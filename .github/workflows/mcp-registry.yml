@@ -1,16 +1,14 @@
 name: Publish to MCP Registry
 
 on:
-  # After every successful PyPI release
-  workflow_run:
-    workflows: ["Publish to PyPI"]
-    types: [completed]
-  # Or by hand (e.g. to re-publish metadata)
+  # Called by publish.yml after the PyPI upload (release: published only)
+  workflow_call:
+  # Or by hand from the default branch (e.g. to re-publish metadata)
   workflow_dispatch:
 
 jobs:
   publish:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.repository == 'thamesdevltd/wpackagist-mcp' && (github.event_name == 'release' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write   # GitHub OIDC login: proves this runs in the thamesdevltd org
@@ -19,12 +17,14 @@ jobs:
       MCP_PUBLISHER_VERSION: v1.8.41
     steps:
       - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-      - name: Check server.json matches the package version
+      - name: Check server.json identity and version
         run: |
           set -euo pipefail
+          test "$(jq -r .name server.json)" = "io.github.thamesdevltd/wpackagist-mcp"
+          test "$(jq -r '.packages | length' server.json)" = "1"
+          test "$(jq -r '.packages[0].registryType' server.json)" = "pypi"
+          test "$(jq -r '.packages[0].identifier' server.json)" = "wpackagist-mcp"
           pkg=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)
           srv=$(jq -r .version server.json)
           pin=$(jq -r '.packages[0].version' server.json)
