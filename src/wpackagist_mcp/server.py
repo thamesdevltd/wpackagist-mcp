@@ -1,0 +1,834 @@
+"""
+wpackagist-mcp: an MCP server for WordPress plugin and theme versions.
+
+Supports two Composer registries:
+
+* wpackagist.org  -> package names ``wpackagist-plugin/<slug>``, ``wpackagist-theme/<slug>``
+  (version data comes from the WordPress.org Plugin/Theme API, which wpackagist mirrors)
+* wp-packages.org -> package names ``wp-plugin/<slug>``, ``wp-theme/<slug>``
+  (version data comes from its Composer v2 metadata, ``/p2/wp-plugin/<slug>.json``)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import os
+import re
+from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
+from urllib.parse import quote
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import Field
+
+from . import __version__
+from .versions import (
+    constraint_lower_bound,
+    is_prerelease,
+    parse_constraint,
+    satisfies,
+    sort_versions,
+    version_gt,
+)
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+WPACKAGIST_BASE = "https://wpackagist.org"
+WP_PACKAGES_BASE = "https://wp-packages.org"
+WORDPRESS_API_BASE = "https://api.wordpress.org"
+PROJECT_URL = "https://github.com/thamesdevltd/wpackagist-mcp"
+
+HTTP_TIMEOUT = 20.0
+HTTP_HEADERS = {
+    "User-Agent": f"wpackagist-mcp/{__version__} (+{PROJECT_URL})",
+    "Accept": "application/json",
+}
+MAX_CONCURRENCY = 8
+MAX_BULK = 20
+MAX_COMPOSER_DEPS = 200
+MAX_COMPOSER_JSON_CHARS = 500_000
+
+Registry = Literal["wpackagist", "wp-packages"]
+PackageType = Literal["plugin", "theme"]
+
+VENDORS: Dict[Tuple[str, str], str] = {
+    ("wpackagist", "plugin"): "wpackagist-plugin",
+    ("wpackagist", "theme"): "wpackagist-theme",
+    ("wp-packages", "plugin"): "wp-plugin",
+    ("wp-packages", "theme"): "wp-theme",
+}
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+
+# ---------------------------------------------------------------------------
+# Server
+# ---------------------------------------------------------------------------
+
+
+def _log_level() -> str:
+    lvl = os.environ.get("WPACKAGIST_MCP_LOG_LEVEL", "WARNING").strip().upper()
+    lvl = {"WARN": "WARNING", "FATAL": "CRITICAL"}.get(lvl, lvl)
+    return lvl if lvl in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL") else "WARNING"
+
+
+mcp = FastMCP(
+    "wpackagist-mcp",
+    instructions=(
+        "Look up WordPress plugin/theme versions for Composer projects (e.g. Roots Bedrock). "
+        "Two registries are supported: 'wpackagist' (wpackagist.org, names like "
+        "wpackagist-plugin/akismet) and 'wp-packages' (wp-packages.org, names like "
+        "wp-plugin/akismet). Full package names select the registry automatically; "
+        "otherwise pass registry. For a composer.json, use wpackagist_parse_composer_json, "
+        "which handles both registries at once."
+    ),
+    log_level=_log_level(),  # type: ignore[arg-type]
+)
+try:  # report our own version in serverInfo instead of the SDK's
+    mcp._mcp_server.version = __version__  # type: ignore[attr-defined]
+except Exception:  # pragma: no cover
+    pass
+
+_READ_ONLY = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": True,
+}
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+
+class PackageError(Exception):
+    """A per-package failure with a user-facing message."""
+
+
+def _registry_label(registry: str) -> str:
+    return "wp-packages.org" if registry == "wp-packages" else "wordpress.org (via wpackagist.org)"
+
+
+def _error_text(e: Exception) -> str:
+    if isinstance(e, PackageError):
+        return str(e)
+    if isinstance(e, httpx.HTTPStatusError):
+        code = e.response.status_code
+        if code == 429:
+            return "Rate limited by upstream (429). Wait a moment and retry."
+        return f"Upstream returned HTTP {code}."
+    if isinstance(e, httpx.TimeoutException):
+        return "Upstream request timed out. Try again shortly."
+    if isinstance(e, httpx.RequestError):
+        return f"Network error: {e}"
+    return f"Unexpected error: {type(e).__name__}: {e}"
+
+
+# ---------------------------------------------------------------------------
+# Package name parsing
+# ---------------------------------------------------------------------------
+
+
+def parse_package_name(entry: str) -> Tuple[Optional[str], Optional[str], str]:
+    """
+    Split a package reference into (registry, package_type, slug).
+
+    Accepts 'wpackagist-plugin/x', 'wpackagist-theme/x', 'wp-plugin/x', 'wp-theme/x',
+    'plugin:x', 'theme:x' and bare 'x'. registry/package_type are None when not implied.
+    """
+    entry = entry.strip().lower()
+    for (registry, pkg_type), vendor in VENDORS.items():
+        if entry.startswith(vendor + "/"):
+            return registry, pkg_type, entry[len(vendor) + 1:]
+    for pkg_type in ("plugin", "theme"):
+        if entry.startswith(pkg_type + ":"):
+            return None, pkg_type, entry[len(pkg_type) + 1:]
+    return None, None, entry
+
+
+def _check_slug(slug: str) -> str:
+    if not _SLUG_RE.match(slug):
+        raise PackageError(
+            f"Invalid slug {slug!r}: WordPress slugs use lowercase letters, digits and hyphens."
+        )
+    return slug
+
+
+def resolve_package(
+    slug: str, package_type: Optional[str], registry: Optional[str]
+) -> Tuple[str, str, str]:
+    """
+    Resolve (registry, package_type, slug). A full package name in slug wins over the
+    defaults; an explicit argument that contradicts the prefix is an error.
+    """
+    p_registry, p_type, bare = parse_package_name(slug)
+    if p_registry and registry and registry != p_registry:
+        raise PackageError(
+            f"'{slug}' is a {p_registry} package name but registry={registry!r} was given."
+        )
+    if p_type and package_type and package_type != p_type:
+        raise PackageError(f"'{slug}' is a {p_type} but package_type={package_type!r} was given.")
+    return (
+        p_registry or registry or "wpackagist",
+        p_type or package_type or "plugin",
+        _check_slug(bare),
+    )
+
+
+def package_name(registry: str, pkg_type: str, slug: str) -> str:
+    return f"{VENDORS[(registry, pkg_type)]}/{slug}"
+
+
+# ---------------------------------------------------------------------------
+# Fetching
+# ---------------------------------------------------------------------------
+
+_semaphores: "Dict[int, asyncio.Semaphore]" = {}
+
+
+def _sem() -> asyncio.Semaphore:
+    """One concurrency limiter per event loop, shared by every tool call on it."""
+    loop_id = id(asyncio.get_running_loop())
+    if loop_id not in _semaphores:
+        _semaphores.clear()  # a new loop means the old one is gone
+        _semaphores[loop_id] = asyncio.Semaphore(MAX_CONCURRENCY)
+    return _semaphores[loop_id]
+
+
+def new_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=HTTP_HEADERS, follow_redirects=True)
+
+
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+RETRIES = 2
+
+
+async def get_with_retry(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    """GET under the concurrency limit, retrying 429/5xx and transport errors with backoff."""
+    for attempt in range(RETRIES + 1):
+        try:
+            async with _sem():
+                resp = await client.get(url)
+        except httpx.TransportError:
+            if attempt == RETRIES:
+                raise
+            await asyncio.sleep(0.5 * 2**attempt)
+            continue
+        if resp.status_code not in RETRY_STATUSES or attempt == RETRIES:
+            return resp
+        retry_after = resp.headers.get("Retry-After", "")
+        delay = float(retry_after) if retry_after.isdigit() else 0.5 * 2**attempt
+        await asyncio.sleep(min(delay, 5.0))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _json(resp: httpx.Response) -> Any:
+    try:
+        return resp.json()
+    except ValueError:
+        raise PackageError(f"Upstream returned a non-JSON response (HTTP {resp.status_code}).")
+
+
+def _wp_api_url(pkg_type: str, slug: str) -> str:
+    kind = "plugins" if pkg_type == "plugin" else "themes"
+    action = "plugin_information" if pkg_type == "plugin" else "theme_information"
+    return (
+        f"{WORDPRESS_API_BASE}/{kind}/info/1.2/?action={action}&request[slug]={quote(slug, safe='')}"
+        "&request[fields][versions]=1&request[fields][last_updated]=1"
+    )
+
+
+def _wp_packages_url(pkg_type: str, slug: str) -> str:
+    return f"{WP_PACKAGES_BASE}/p2/wp-{pkg_type}/{quote(slug, safe='')}.json"
+
+
+def registry_url(registry: str, pkg_type: str, slug: str) -> str:
+    if registry == "wp-packages":
+        return f"{WP_PACKAGES_BASE}/packages/wp-{pkg_type}/{quote(slug, safe='')}"
+    return f"{WPACKAGIST_BASE}/search?q={quote(slug, safe='')}&type={pkg_type}"
+
+
+async def fetch_package(
+    client: httpx.AsyncClient, registry: str, pkg_type: str, slug: str
+) -> Dict[str, Any]:
+    """
+    Fetch one package. Returns:
+        {"versions": {ver: {"download_url": str}}, "latest_time": str|None, "api_latest": str|None}
+    Raises PackageError / httpx errors.
+    """
+    name = package_name(registry, pkg_type, slug)
+    url = _wp_packages_url(pkg_type, slug) if registry == "wp-packages" else _wp_api_url(pkg_type, slug)
+    resp = await get_with_retry(client, url)
+
+    if registry == "wp-packages":
+        if resp.status_code == 404:
+            raise PackageError(
+                f"{name} not found on wp-packages.org. Check the slug, and that the "
+                f"{pkg_type} is listed on wordpress.org."
+            )
+        resp.raise_for_status()
+        data = _json(resp)
+        entries = data.get("packages", {}).get(name) if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            raise PackageError(f"wp-packages.org returned unexpected metadata for {name}.")
+        versions = {
+            e["version"]: {"download_url": (e.get("dist") or {}).get("url", "")}
+            for e in entries
+            if isinstance(e, dict) and isinstance(e.get("version"), str)
+        }
+        # wp-packages 'time' is the mirror's import time, not the release date: not reported.
+        return {"versions": versions, "latest_time": None, "api_latest": None}
+
+    # WordPress.org API (the data wpackagist.org serves)
+    if resp.status_code == 404:
+        body = None
+        try:
+            body = resp.json()
+        except ValueError:
+            pass
+        if isinstance(body, dict) and body.get("error") == "closed":
+            reason = body.get("reason_text") or body.get("reason") or "unspecified reason"
+            closed = body.get("closed_date", "unknown date")
+            raise PackageError(
+                f"{name} has been CLOSED on wordpress.org ({reason}, since {closed}) "
+                "and receives no updates. Consider replacing it."
+            )
+        raise PackageError(
+            f"{name} not found on wordpress.org. Check the slug is correct and the {pkg_type} is public."
+        )
+    resp.raise_for_status()
+    data = _json(resp)
+    if not isinstance(data, dict) or "slug" not in data:
+        raise PackageError(f"{name} not found on wordpress.org.")
+    raw = data.get("versions") or {}
+    versions = {
+        v: {"download_url": url}
+        for v, url in (raw.items() if isinstance(raw, dict) else [])
+        if v != "trunk"
+    }
+    api_latest = data.get("version") if isinstance(data.get("version"), str) else None
+    if api_latest and api_latest not in versions and data.get("download_link"):
+        versions[api_latest] = {"download_url": data["download_link"]}
+    return {
+        "versions": versions,
+        "latest_time": data.get("last_updated"),
+        "api_latest": api_latest,
+    }
+
+
+def summarize(pkg: Dict[str, Any], include_prereleases: bool = False) -> Dict[str, Any]:
+    """Sort versions and pick the latest stable (or latest overall when include_prereleases)."""
+    ordered = sort_versions(list(pkg["versions"]))
+    stable = [v for v in ordered if not is_prerelease(v)]
+    pool = ordered if include_prereleases else stable
+    latest = pool[0] if pool else None
+    return {
+        "ordered": ordered,
+        "stable": stable,
+        "latest": latest,
+        "latest_prerelease": next((v for v in ordered if is_prerelease(v)), None)
+        if ordered and is_prerelease(ordered[0])
+        else None,
+        "latest_released": pkg["latest_time"] if latest and latest == pkg["api_latest"] else None,
+    }
+
+
+async def fetch_many(
+    items: List[Tuple[str, str, str]],
+) -> List[Any]:
+    """Fetch (registry, type, slug) items concurrently; each result is a dict or an Exception."""
+    async with new_client() as client:
+        return await asyncio.gather(
+            *[fetch_package(client, r, t, s) for r, t, s in items], return_exceptions=True
+        )
+
+
+def _dump(obj: Any) -> str:
+    return json.dumps(obj, indent=2, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# Shared parameter types
+# ---------------------------------------------------------------------------
+
+SlugArg = Annotated[
+    str,
+    Field(
+        min_length=1,
+        max_length=214,
+        description=(
+            "Plugin/theme slug ('woocommerce') or full package name "
+            "('wpackagist-plugin/woocommerce', 'wp-theme/twentytwentyfour'). "
+            "A full name sets registry and package_type automatically."
+        ),
+    ),
+]
+TypeArg = Annotated[
+    Optional[PackageType],
+    Field(description="'plugin' or 'theme'. Default: inferred from the name, else 'plugin'."),
+]
+RegistryArg = Annotated[
+    Optional[Registry],
+    Field(
+        description=(
+            "'wpackagist' (wpackagist.org, wpackagist-plugin/* names) or 'wp-packages' "
+            "(wp-packages.org, wp-plugin/* names). Default: inferred from the name, else 'wpackagist'."
+        )
+    ),
+]
+PackagesArg = Annotated[
+    List[str],
+    Field(min_length=1, max_length=MAX_BULK),
+]
+
+# ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool(
+    name="wpackagist_get_latest_version",
+    title="Latest version of a WordPress plugin or theme",
+    annotations=_READ_ONLY,
+    structured_output=False,
+)
+async def wpackagist_get_latest_version(
+    slug: SlugArg,
+    package_type: TypeArg = None,
+    registry: RegistryArg = None,
+    limit: Annotated[int, Field(ge=1, le=50, description="Recent versions to list (1-50)")] = 10,
+) -> str:
+    """
+    Get the latest STABLE version of a WordPress plugin or theme on wpackagist.org or
+    wp-packages.org, plus recent versions and the Composer package name to require.
+    Pre-releases (alpha/beta/RC) are never reported as latest; a newer pre-release is
+    shown separately as latest_prerelease.
+    """
+    try:
+        reg, ptype, s = resolve_package(slug, package_type, registry)
+        async with new_client() as client:
+            pkg = await fetch_package(client, reg, ptype, s)
+    except Exception as e:
+        raise ToolError(_error_text(e))
+
+    info = summarize(pkg)
+    if not info["latest"]:
+        raise ToolError(f"{package_name(reg, ptype, s)} has no stable releases.")
+    return _dump({
+        "package": package_name(reg, ptype, s),
+        "registry": reg,
+        "latest_version": info["latest"],
+        "latest_released": info["latest_released"] or "unknown",
+        "latest_prerelease": info["latest_prerelease"],
+        "download_url": pkg["versions"][info["latest"]]["download_url"],
+        "recent_versions": info["stable"][:limit],
+        "total_stable_versions": len(info["stable"]),
+        "registry_url": registry_url(reg, ptype, s),
+    })
+
+
+@mcp.tool(
+    name="wpackagist_get_all_versions",
+    title="All versions of a WordPress plugin or theme",
+    annotations=_READ_ONLY,
+    structured_output=False,
+)
+async def wpackagist_get_all_versions(
+    slug: SlugArg,
+    package_type: TypeArg = None,
+    registry: RegistryArg = None,
+    limit: Annotated[int, Field(ge=1, le=500, description="Max versions to return (1-500)")] = 50,
+    include_prereleases: Annotated[
+        bool, Field(description="Include alpha/beta/RC versions (flagged with prerelease=true)")
+    ] = False,
+) -> str:
+    """
+    Get the version history of a WordPress plugin or theme, newest first, with download
+    URLs. Useful for pinning a specific version in composer.json.
+    """
+    try:
+        reg, ptype, s = resolve_package(slug, package_type, registry)
+        async with new_client() as client:
+            pkg = await fetch_package(client, reg, ptype, s)
+    except Exception as e:
+        raise ToolError(_error_text(e))
+
+    info = summarize(pkg, include_prereleases)
+    pool = info["ordered"] if include_prereleases else info["stable"]
+    return _dump({
+        "package": package_name(reg, ptype, s),
+        "registry": reg,
+        "versions": [
+            {
+                "version": v,
+                "prerelease": is_prerelease(v),
+                "download_url": pkg["versions"][v]["download_url"],
+            }
+            for v in pool[:limit]
+        ],
+        "shown": min(limit, len(pool)),
+        "total": len(pool),
+    })
+
+
+def _bulk_items(packages: List[str], registry: Optional[str]) -> Tuple[List[Tuple[str, str, str]], Dict[str, str], List[str]]:
+    """Resolve + de-duplicate bulk entries. Returns (items, errors_by_input, duplicates)."""
+    items: List[Tuple[str, str, str]] = []
+    errors: Dict[str, str] = {}
+    seen: set = set()
+    duplicates: List[str] = []
+    for raw in packages:
+        try:
+            item = resolve_package(raw, None, registry)
+        except PackageError as e:
+            errors[raw] = str(e)
+            continue
+        if item in seen:
+            duplicates.append(raw)
+            continue
+        seen.add(item)
+        items.append(item)
+    return items, errors, duplicates
+
+
+@mcp.tool(
+    name="wpackagist_bulk_latest_versions",
+    title="Latest versions for several plugins/themes",
+    annotations=_READ_ONLY,
+    structured_output=False,
+)
+async def wpackagist_bulk_latest_versions(
+    packages: Annotated[
+        List[str],
+        Field(
+            min_length=1,
+            max_length=MAX_BULK,
+            description=(
+                "Up to 20 packages: 'akismet' (plugin), 'theme:astra', 'wp-plugin/akismet', "
+                "'wpackagist-theme/twentytwentyfour'."
+            ),
+        ),
+    ],
+    registry: RegistryArg = None,
+) -> str:
+    """Get the latest stable version of several WordPress plugins/themes in one call."""
+    items, errors, duplicates = _bulk_items(packages, registry)
+    fetched = await fetch_many(items)
+
+    results: Dict[str, Any] = {k: {"error": v} for k, v in errors.items()}
+    for (reg, ptype, s), pkg in zip(items, fetched):
+        name = package_name(reg, ptype, s)
+        if isinstance(pkg, BaseException):
+            results[name] = {"error": _error_text(pkg)}  # type: ignore[arg-type]
+            continue
+        info = summarize(pkg)
+        if not info["latest"]:
+            results[name] = {"error": "No stable releases."}
+            continue
+        results[name] = {
+            "latest_version": info["latest"],
+            "latest_released": info["latest_released"] or "unknown",
+            "latest_prerelease": info["latest_prerelease"],
+        }
+    out: Dict[str, Any] = {"results": results, "queried": len(items)}
+    if duplicates:
+        out["duplicates_ignored"] = duplicates
+    return _dump(out)
+
+
+@mcp.tool(
+    name="wpackagist_search",
+    title="Search WordPress plugins and themes",
+    annotations=_READ_ONLY,
+    structured_output=False,
+)
+async def wpackagist_search(
+    query: Annotated[str, Field(min_length=1, max_length=100, description="Search term")],
+    package_type: Annotated[
+        Literal["plugin", "theme", "any"], Field(description="Filter by type")
+    ] = "any",
+    per_page: Annotated[int, Field(ge=1, le=20, description="Results per type (1-20)")] = 10,
+    registry: Annotated[
+        Registry,
+        Field(description="Registry whose Composer names are returned in composer_require"),
+    ] = "wpackagist",
+) -> str:
+    """
+    Search WordPress.org plugins/themes by keyword (both registries mirror WordPress.org).
+    Returns slug, name, latest version, installs and the Composer name to require.
+    """
+    q = quote(query, safe="")
+    targets = []
+    if package_type in ("any", "plugin"):
+        targets.append((
+            "plugin",
+            f"{WORDPRESS_API_BASE}/plugins/info/1.2/?action=query_plugins&request[search]={q}"
+            f"&request[per_page]={per_page}&request[fields][versions]=0",
+        ))
+    if package_type in ("any", "theme"):
+        targets.append((
+            "theme",
+            f"{WORDPRESS_API_BASE}/themes/info/1.2/?action=query_themes&request[search]={q}"
+            f"&request[per_page]={per_page}",
+        ))
+
+    async with new_client() as client:
+        responses = await asyncio.gather(*[client.get(u) for _, u in targets], return_exceptions=True)
+
+    found: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    for (kind, _), resp in zip(targets, responses):
+        try:
+            if isinstance(resp, BaseException):
+                raise resp
+            resp.raise_for_status()
+            data = _json(resp)
+        except Exception as e:
+            errors.append(f"{kind} search failed: {_error_text(e)}")
+            continue
+        for p in data.get(f"{kind}s", []) or []:
+            slug = p.get("slug", "")
+            found.append({
+                "type": kind,
+                "slug": slug,
+                "name": html.unescape(p.get("name") or ""),
+                "version": p.get("version", "unknown"),
+                "description": html.unescape(p.get("short_description") or p.get("description") or "")[:150],
+                "composer_require": package_name(registry, kind, slug),
+                "active_installs": p.get("active_installs", 0),
+                "last_updated": p.get("last_updated", ""),
+            })
+
+    if errors and not found:
+        raise ToolError("; ".join(errors))
+    out: Dict[str, Any] = {"query": query, "registry": registry, "count": len(found), "results": found}
+    if errors:
+        out["errors"] = errors
+    return _dump(out)
+
+
+@mcp.tool(
+    name="wpackagist_check_updates",
+    title="Check installed plugins/themes for updates",
+    annotations=_READ_ONLY,
+    structured_output=False,
+)
+async def wpackagist_check_updates(
+    packages: Annotated[
+        List[str],
+        Field(
+            min_length=1,
+            max_length=MAX_BULK,
+            description=(
+                "Up to 20 'package:installed_version' items, e.g. 'woocommerce:8.4.0', "
+                "'theme:astra:4.1.0', 'wp-plugin/akismet:5.3'. A bare name shows latest only."
+            ),
+        ),
+    ],
+    registry: RegistryArg = None,
+) -> str:
+    """Compare installed versions of WordPress plugins/themes with the latest stable release."""
+    parsed: List[Tuple[str, Tuple[str, str, str], Optional[str]]] = []
+    results: Dict[str, Any] = {}
+    for raw in packages:
+        entry, installed = raw.strip(), None
+        type_prefix = ""
+        for t in ("plugin:", "theme:"):
+            if entry.lower().startswith(t):
+                type_prefix, entry = t, entry[len(t):]
+        head, sep, tail = entry.rpartition(":")
+        if sep and head and re.match(r"^v?\d", tail.strip(), re.IGNORECASE):
+            entry, installed = head, tail.strip()
+        entry = type_prefix + entry
+        try:
+            parsed.append((raw, resolve_package(entry, None, registry), installed))
+        except PackageError as e:
+            results[raw] = {"error": str(e)}
+
+    unique = list(dict.fromkeys(item for _, item, _ in parsed))
+    fetched = dict(zip(unique, await fetch_many(unique)))
+
+    for raw, item, installed in parsed:
+        name = package_name(*item)
+        key = name if sum(1 for _, i, _ in parsed if i == item) == 1 else f"{name}:{installed or ''}"
+        pkg = fetched[item]
+        if isinstance(pkg, BaseException):
+            results[key] = {"error": _error_text(pkg)}  # type: ignore[arg-type]
+            continue
+        info = summarize(pkg)
+        latest = info["latest"]
+        if not latest:
+            results[key] = {"error": "No stable releases."}
+            continue
+        row: Dict[str, Any] = {
+            "latest_version": latest,
+            "latest_released": info["latest_released"] or "unknown",
+        }
+        if installed:
+            upd = version_gt(latest, installed)
+            row.update({
+                "installed_version": installed,
+                "update_available": upd,
+                "status": "update available" if upd else "up to date",
+            })
+        else:
+            row["note"] = "No installed version given; showing latest only."
+        results[key] = row
+
+    return _dump({
+        "summary": {
+            "up_to_date": sum(1 for r in results.values() if r.get("update_available") is False),
+            "updates_available": sum(1 for r in results.values() if r.get("update_available") is True),
+            "errors": sum(1 for r in results.values() if "error" in r),
+        },
+        "packages": results,
+    })
+
+
+@mcp.tool(
+    name="wpackagist_parse_composer_json",
+    title="Audit a composer.json's WordPress dependencies",
+    annotations=_READ_ONLY,
+    structured_output=False,
+)
+async def wpackagist_parse_composer_json(
+    composer_json: Annotated[
+        str,
+        Field(
+            min_length=2,
+            max_length=MAX_COMPOSER_JSON_CHARS,
+            description="Full contents of composer.json",
+        ),
+    ],
+    include_dev: Annotated[bool, Field(description="Also check require-dev")] = False,
+) -> str:
+    """
+    Audit every wpackagist-plugin/*, wpackagist-theme/*, wp-plugin/* and wp-theme/*
+    dependency in a composer.json (both registries in one pass). For each it reports the
+    constraint, its lower bound, the latest stable version, whether the constraint already
+    allows that version (so 'composer update' gets it), and whether the latest is newer
+    than the constraint's lower bound.
+    """
+    try:
+        data = json.loads(composer_json)
+    except json.JSONDecodeError as e:
+        raise ToolError(f"Invalid JSON: {e}")
+    if not isinstance(data, dict):
+        raise ToolError("composer.json must be a JSON object.")
+
+    def section(key: str) -> Dict[str, Any]:
+        value = data.get(key)
+        return value if isinstance(value, dict) else {}
+
+    sources = [("require", section("require"))]
+    if include_dev:
+        sources.append(("require-dev", section("require-dev")))
+
+    entries: List[Dict[str, Any]] = []
+    for source, deps in sources:
+        for pkg, constraint in deps.items():
+            reg, ptype, slug = parse_package_name(str(pkg))
+            if reg is None or ptype is None:
+                continue
+            entries.append({
+                "item": (reg, ptype, slug),
+                "package": package_name(reg, ptype, slug),
+                "constraint": constraint if isinstance(constraint, str) else None,
+                "source": source,
+            })
+
+    if not entries:
+        return _dump({
+            "summary": {"project": data.get("name", "unknown"), "total_wordpress_deps": 0},
+            "packages": {},
+            "note": (
+                "No WordPress registry dependencies found. Names must start with "
+                "wpackagist-plugin/, wpackagist-theme/, wp-plugin/ or wp-theme/."
+                + ("" if include_dev else " Pass include_dev=true to scan require-dev.")
+            ),
+        })
+    if len(entries) > MAX_COMPOSER_DEPS:
+        raise ToolError(f"Too many WordPress dependencies ({len(entries)}); the limit is {MAX_COMPOSER_DEPS}.")
+
+    valid = []
+    report: Dict[str, Any] = {}
+    for e in entries:
+        if not _SLUG_RE.match(e["item"][2]):
+            report[e["key"]] = {"source": e["source"], "error": "Invalid package slug."}
+        else:
+            valid.append(e)
+    names = [e["package"] for e in entries]
+    for e in entries:
+        e["key"] = e["package"] if names.count(e["package"]) == 1 else f'{e["package"]} ({e["source"]})'
+    unique = list(dict.fromkeys(e["item"] for e in valid))
+    by_item = dict(zip(unique, await fetch_many(unique)))
+
+    for e in valid:
+        pkg = by_item[e["item"]]
+        base: Dict[str, Any] = {"constraint": e["constraint"], "source": e["source"]}
+        if isinstance(pkg, BaseException):
+            report[e["key"]] = {**base, "error": _error_text(pkg)}  # type: ignore[arg-type]
+            continue
+        info = summarize(pkg)
+        latest = info["latest"]
+        if not latest:
+            report[e["key"]] = {**base, "error": "No stable releases."}
+            continue
+        c = e["constraint"]
+        understood = bool(c) and parse_constraint(c) is not None
+        lower = constraint_lower_bound(c) if understood else None
+        allows = satisfies(latest, c) if understood else None
+        upd = version_gt(latest, lower) if lower else None
+        if c is None:
+            status = "constraint is not a string; showing latest"
+        elif c.strip().lower().startswith("dev-") or "#" in c:
+            status = "tracks a dev branch/commit; compare manually"
+        elif not understood:
+            status = "constraint not understood; compare manually"
+        elif allows is False:
+            status = "latest is OUTSIDE the constraint: widen it to upgrade"
+        elif upd:
+            status = "newer version allowed by constraint: run composer update"
+        elif lower:
+            status = "up to date"
+        else:
+            status = "unpinned: showing latest"
+        report[e["key"]] = {
+            **base,
+            "constraint_lower_bound": lower,
+            "latest_version": latest,
+            "latest_released": info["latest_released"] or "unknown",
+            "constraint_allows_latest": allows,
+            "update_available": upd,
+            "status": status,
+        }
+
+    regs = [e["item"][0] for e in entries]
+    return _dump({
+        "summary": {
+            "project": data.get("name", "unknown"),
+            "total_wordpress_deps": len(entries),
+            "by_registry": {r: regs.count(r) for r in ("wpackagist", "wp-packages") if r in regs},
+            "updates_available": sum(1 for r in report.values() if r.get("update_available") is True),
+            "outside_constraint": sum(1 for r in report.values() if r.get("constraint_allows_latest") is False),
+            "up_to_date": sum(1 for r in report.values() if r.get("status") == "up to date"),
+            "errors": sum(1 for r in report.values() if "error" in r),
+        },
+        "packages": report,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def main() -> None:
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()
