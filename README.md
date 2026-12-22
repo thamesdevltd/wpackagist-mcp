@@ -2,7 +2,7 @@
 
 > mcp-name: io.github.thamesdevltd/wpackagist-mcp
 
-[![CI](https://github.com/thamesdevltd/wpackagist-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/thamesdevltd/wpackagist-mcp/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/wpackagist-mcp)](https://pypi.org/project/wpackagist-mcp/) [![CI](https://github.com/thamesdevltd/wpackagist-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/thamesdevltd/wpackagist-mcp/actions/workflows/ci.yml)
 
 An [MCP](https://modelcontextprotocol.io) server that lets AI assistants (Claude Code, Claude Desktop, Cursor and others) look up **WordPress plugin and theme versions for Composer projects**, such as [Roots Bedrock](https://roots.io/bedrock/) sites.
 
@@ -26,7 +26,7 @@ Requires [uv](https://docs.astral.sh/uv/) (or Python 3.10+ and pip).
 ### Claude Code
 
 ```bash
-claude mcp add wpackagist -- uvx --from git+https://github.com/thamesdevltd/wpackagist-mcp wpackagist-mcp
+claude mcp add wpackagist -- uvx wpackagist-mcp
 ```
 
 Or add it to a project's `.mcp.json`:
@@ -37,7 +37,7 @@ Or add it to a project's `.mcp.json`:
     "wpackagist": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/thamesdevltd/wpackagist-mcp", "wpackagist-mcp"]
+      "args": ["wpackagist-mcp"]
     }
   }
 }
@@ -50,18 +50,18 @@ Or add it to a project's `.mcp.json`:
   "mcpServers": {
     "wpackagist": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/thamesdevltd/wpackagist-mcp", "wpackagist-mcp"]
+      "args": ["wpackagist-mcp"]
     }
   }
 }
 ```
 
-To pin a release, append a tag, for example `git+https://github.com/thamesdevltd/wpackagist-mcp@v1.0.0`.
+To pin a release, use `wpackagist-mcp@1.0.0`. To run the latest unreleased code: `uvx --from git+https://github.com/thamesdevltd/wpackagist-mcp wpackagist-mcp`.
 
 ### With pip
 
 ```bash
-pip install git+https://github.com/thamesdevltd/wpackagist-mcp
+pip install wpackagist-mcp
 wpackagist-mcp   # speaks MCP over stdio
 ```
 
