@@ -2,7 +2,7 @@
 
 > mcp-name: io.github.thamesdevltd/wpackagist-mcp
 
-[![PyPI](https://img.shields.io/pypi/v/wpackagist-mcp)](https://pypi.org/project/wpackagist-mcp/) [![CI](https://github.com/thamesdevltd/wpackagist-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/thamesdevltd/wpackagist-mcp/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/wpackagist-mcp?label=pypi&cacheSeconds=3600)](https://pypi.org/project/wpackagist-mcp/) [![CI](https://github.com/thamesdevltd/wpackagist-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/thamesdevltd/wpackagist-mcp/actions/workflows/ci.yml)
 
 An [MCP](https://modelcontextprotocol.io) server that lets AI assistants (Claude Code, Claude Desktop, Cursor and others) look up **WordPress plugin and theme versions for Composer projects**, such as [Roots Bedrock](https://roots.io/bedrock/) sites.
 
