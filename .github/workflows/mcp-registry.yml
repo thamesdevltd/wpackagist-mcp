@@ -1,0 +1,57 @@
+name: Publish to MCP Registry
+
+on:
+  # After every successful PyPI release
+  workflow_run:
+    workflows: ["Publish to PyPI"]
+    types: [completed]
+  # Or by hand (e.g. to re-publish metadata)
+  workflow_dispatch:
+
+jobs:
+  publish:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # GitHub OIDC login: proves this runs in the thamesdevltd org
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.41
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Check server.json matches the package version
+        run: |
+          set -euo pipefail
+          pkg=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)
+          srv=$(jq -r .version server.json)
+          pin=$(jq -r '.packages[0].version' server.json)
+          echo "pyproject=$pkg server.json=$srv package=$pin"
+          test "$pkg" = "$srv" && test "$pkg" = "$pin"
+          # The registry needs the version on PyPI first
+          curl --fail --silent --output /dev/null "https://pypi.org/pypi/wpackagist-mcp/$pkg/json"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+
+      - name: Log in to the MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish
+        run: ./mcp-publisher publish

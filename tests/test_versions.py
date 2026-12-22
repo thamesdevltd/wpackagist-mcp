@@ -124,3 +124,15 @@ def test_long_constraints_are_fast_and_unsupported():
     for s in ["1" + " " * 400_000 + "x", "1 " * 200_000, " as" * 100_000]:
         assert satisfies("1.0", s) is None
     assert time.perf_counter() - t < 1.0
+
+
+def test_server_json_version_matches_package():
+    import json
+    import pathlib
+    import re
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    pkg = re.search(r'^version = "([^"]+)"', (root / "pyproject.toml").read_text(), re.M).group(1)
+    srv = json.loads((root / "server.json").read_text())
+    assert srv["version"] == pkg
+    assert all(p["version"] == pkg for p in srv["packages"])

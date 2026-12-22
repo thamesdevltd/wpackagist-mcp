@@ -168,6 +168,13 @@ It handles `^`, `~`, `>=`, `<`, `!=`, wildcards (`1.2.*`), AND (space or comma) 
 
 ---
 
+## Releasing (maintainers)
+
+1. Bump `version` in `pyproject.toml` **and** both versions in `server.json` (a test enforces this).
+2. Push, then publish a GitHub release tagged `vX.Y.Z`.
+3. `publish.yml` uploads to PyPI (Trusted Publishing), then `mcp-registry.yml` updates the
+   [MCP Registry](https://registry.modelcontextprotocol.io) entry `io.github.thamesdevltd/wpackagist-mcp`.
+
 ## Development
 
 ```bash

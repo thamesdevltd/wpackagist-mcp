@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.thamesdevltd/wpackagist-mcp",
+  "title": "WordPress Packagist",
+  "description": "WordPress plugin/theme versions on wpackagist.org and wp-packages.org for Composer/Bedrock",
+  "version": "1.0.0",
+  "websiteUrl": "https://github.com/thamesdevltd/wpackagist-mcp",
+  "repository": {
+    "url": "https://github.com/thamesdevltd/wpackagist-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "wpackagist-mcp",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
