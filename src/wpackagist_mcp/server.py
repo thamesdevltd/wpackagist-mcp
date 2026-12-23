@@ -472,12 +472,22 @@ async def fetch_vulnerabilities(client: httpx.AsyncClient, path: str) -> Any:
     if hit and time.monotonic() - hit[0] < VULN_CACHE_SECONDS:
         return hit[1]
     kind, _, name = path.partition("/")
+    if kind == "core":
+        name = vulns.canonical_core(name)
     resp = await get_with_retry(client, f"{WPVULNERABILITY_BASE}/{kind}/{quote(name, safe='')}/", retries=1)
     resp.raise_for_status()
     body = _json(resp)
     data = body.get("data") if isinstance(body, dict) else None
     if not isinstance(data, dict) or body.get("error") or data.get(kind) != name:
         raise PackageError("The vulnerability database returned an unexpected answer.")
+    if kind == "core" and data.get("vulnerability") is None:
+        # The database answers the same way for "nothing known" and "no such version".
+        try:
+            check = await get_with_retry(client, f"{WORDPRESS_API_BASE}/core/stable-check/1.0/", retries=1)
+            check.raise_for_status()
+            data = {**data, "release_status": check.json().get(name)}
+        except Exception:
+            return data  # reported as unknown, and not cached
     if len(_vuln_cache) >= VULN_CACHE_ENTRIES:
         _vuln_cache.clear()
     _vuln_cache[path] = (time.monotonic(), data)
@@ -512,7 +522,8 @@ def _add_vulnerabilities(
     if result["status"] == vulns.VULNERABLE:
         urgent = ", exploited in the wild" if result.get("exploited_in_the_wild") else ""
         n = result["count"]
-        text = f"VULNERABLE ({n} known, highest severity: {result['highest_severity']}{urgent})"
+        more = f", {result['unconfirmed_count']} more unconfirmed" if result.get("unconfirmed_count") else ""
+        text = f"VULNERABLE ({n} known{more}, highest severity: {result['highest_severity']}{urgent})"
         row["status"] = f"{text}. {row['status']}" if row.get("status") else text
 
 

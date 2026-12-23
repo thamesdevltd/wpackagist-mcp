@@ -24,10 +24,25 @@ _RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "none": 0}
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}\Z")
 
 
+# Versions parse_version() reads without dropping anything. It ignores a fifth number, '-1' or a
+# lone letter ('5.3.1a'), which is fine for sorting but not for deciding that a version is fixed.
+_EXACT_RE = re.compile(
+    r"v?\d{1,9}(\.\d{1,9}){0,3}([.\-_+]?((alpha|beta|rc|patch|pl)[.\-_]?\d{0,9}|[abcp]\d{1,9}))?", re.IGNORECASE
+)
+
+
+def canonical_core(version: str) -> str:
+    """WordPress calls it '6.7', some Composer packages '6.7.0'."""
+    v = version.strip().lower().lstrip("v")
+    return v[:-2] if re.fullmatch(r"\d+\.\d+\.0", v) else v
+
+
 def _compare(version: str, op: str, bound: str) -> Optional[bool]:
     v, b = parse_version(version), parse_version(bound)
     if v is None or b is None:
         return None
+    if v[0] == b[0] and not all(_EXACT_RE.fullmatch(s.strip()) for s in (version, bound)):
+        return None  # the part that would decide it was dropped by the parser
     return {"lt": v < b, "le": v <= b, "gt": v > b, "ge": v >= b, "eq": v == b, "ne": v != b}.get(op)
 
 
@@ -129,6 +144,12 @@ def _found(affected: List[Dict[str, Any]], unsure: List[Dict[str, Any]]) -> Dict
     out["highest_severity"] = max((d["severity"] for d in listed), key=lambda s: _RANK.get(s, 1.5))
     if any(d.get("exploited_in_the_wild") for d in listed):
         out["exploited_in_the_wild"] = True
+    if affected and unsure:
+        shown = {d["cve"] or d["title"].lower() for d in listed}
+        maybe = [d for d in _listing(unsure) if (d["cve"] or d["title"].lower()) not in shown]
+        if maybe:
+            out["unconfirmed_count"] = len(maybe)
+            out["unconfirmed"] = maybe[:MAX_LISTED]
     if not affected:
         out["reason"] = (
             "Listed as unfixed, or with an unreadable version range, so it isn't clear whether "
@@ -178,11 +199,19 @@ def assess(
 
 
 def assess_core(data: Any, installed: str) -> Dict[str, Any]:
-    """Assess a WordPress version. Core data is per version, so every record listed applies."""
-    if not isinstance(data, dict) or data.get("core") != installed:
+    """
+    Assess a WordPress version. Core data is per version, so every record listed applies. When
+    nothing is listed, 'release_status' (from wordpress.org) must confirm the version exists.
+    """
+    if not isinstance(data, dict) or data.get("core") != canonical_core(installed):
         return unknown("The vulnerability database returned an unexpected answer.")
     records = data.get("vulnerability")
     if records is None:
+        release = data.get("release_status")
+        if release == "insecure":
+            return {"status": UNCONFIRMED, "reason": "Nothing is listed, but wordpress.org marks this version as insecure."}
+        if release not in ("latest", "outdated"):
+            return unknown("Nothing is listed, and wordpress.org could not confirm this is a released version.")
         return {
             "status": NONE_KNOWN,
             "note": "Nothing is listed for this version. For a brand-new release that may mean it hasn't been reviewed yet.",

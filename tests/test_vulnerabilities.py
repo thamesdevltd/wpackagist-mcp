@@ -41,6 +41,14 @@ def record(operator, cve="CVE-2024-11111", severity="high", score="8.1", kev=Fal
     ("4.7", op("4.6", "le", unfixed="1"), None),         # newer than the record, never marked fixed
     ("1.0", op("4.6", "le", "2.0", "ge", unfixed="1"), False),
     ("4.6", op("4.6", "lt", unfixed="1"), None),
+    # the parser drops these endings, so equal-looking versions can't be judged
+    ("1.2.3", op("1.2.3-1", "lt"), None),
+    ("1.2.3.4.3", op("1.2.3.4.5", "lt"), None),
+    ("5.3.1", op("5.3.1a", "lt"), None),
+    ("5.3.1a", op("5.3.1", "le"), None),
+    ("5.3.2", op("5.3.1a", "lt"), False),
+    ("5.3.0", op("5.3.1a", "lt"), True),
+    ("2.0-rc.1", op("2.0", "lt"), True),
     ("1.0", op("banana", "lt"), None),
     ("1.0", op("2.0", "weird"), None),
     ("1.0", op("2.0", None), None),
@@ -88,6 +96,7 @@ VULN = {
     "gone": {"name": "Gone", "vulnerability": [record(op("9.0", "lt"))]},
     "new": {"name": None, "vulnerability": None},
 }
+STABLE: "dict | None" = {"6.7": "insecure", "7.1.3": "insecure", "7.1.5": "outdated", "7.2": "latest"}
 calls: list = []
 
 
@@ -104,6 +113,10 @@ def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"error": 0, "data": {kind: name, **VULN[name]}})
     if host == "repo.packagist.org":
         return httpx.Response(200, json={"packages": {"roots/wordpress": [{"version": "7.2"}, {"version": "7.1.5"}, {"version": "7.1.3"}]}})
+    if "stable-check" in url:
+        if STABLE is None:
+            return httpx.Response(500)
+        return httpx.Response(200, json=STABLE)
     if "version-check" in url:
         return httpx.Response(200, json={"offers": [{"version": "7.2", "php_version": "7.4"}]})
     if "gone" in url:
@@ -208,3 +221,29 @@ async def test_answer_for_another_plugin_is_rejected(monkeypatch):
     monkeypatch.setattr(S, "new_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(wrong)))
     r = json.loads(await S.wpackagist_check_vulnerabilities(["bad:1.0"]))
     assert r["packages"]["plugin/bad:1.0"]["security"]["status"] == "unknown"
+
+
+def test_unconfirmed_records_are_not_hidden_by_confirmed_ones():
+    recs = [record(op("2.0", "lt"), severity="low", score="2"),
+            record(op("0.9", "le", unfixed="1"), cve="CVE-2024-22222", severity="critical", score="9.8")]
+    r = V.assess({"name": "X", "vulnerability": recs}, "1.0", None, "2.0")
+    assert r["status"] == "vulnerable" and r["count"] == 1
+    assert r["unconfirmed_count"] == 1 and r["unconfirmed"][0]["cve"] == "CVE-2024-22222"
+    assert "no release is confirmed free" in r["fix"]
+
+
+async def core_security(version):
+    r = json.loads(await S.wpackagist_check_vulnerabilities([], version))
+    return r["wordpress_core"]["security"]["status"]
+
+
+async def test_core_version_forms_and_unlisted_versions(monkeypatch):
+    assert await core_security("7.1.3") == "vulnerable"
+    assert await core_security("7.2.0") == "none_known"      # johnpbloch/wordpress style
+    assert "/core/7.2/" in calls and "/core/7.2.0/" not in calls
+    assert await core_security("6.7.0") == "unconfirmed"     # not in the database, insecure on wordpress.org
+    assert await core_security("99.9") == "unknown"
+    assert await core_security("7.3-RC1") == "unknown"
+    S._vuln_cache.clear()
+    monkeypatch.setitem(globals(), "STABLE", None)
+    assert await core_security("7.2") == "unknown"

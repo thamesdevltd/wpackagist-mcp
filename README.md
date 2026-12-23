@@ -138,9 +138,9 @@ Your PHP version comes from `config.platform.php`, or the minimum in `require.ph
 | `status` | Meaning |
 |---|---|
 | `vulnerable` | The installed version is affected. Comes with severity, CVE, links and, when there is one, a `fix` |
-| `unconfirmed` | Something is listed, but it isn't clear whether it affects your version |
+| `unconfirmed` | Something is listed, but it isn't clear whether it affects your version. Often it's marked unfixed for an older version and nobody has confirmed a fix |
 | `none_known` | Nothing is listed for this version. That isn't proof that it's safe |
-| `unknown` | Couldn't be checked: not in the database, a dev version, or the lookup failed |
+| `unknown` | Couldn't be checked: not in the database, a dev or unreleased version, or the lookup failed |
 
 Issues exploited in real attacks are marked `exploited_in_the_wild`. This needs a `composer.lock`. Pass `check_vulnerabilities: false` to turn it off.
 
