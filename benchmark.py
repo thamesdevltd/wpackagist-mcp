@@ -9,6 +9,8 @@ The offline unit tests live in tests/ (run with: uv run pytest).
 
 import asyncio
 import json
+import tempfile
+from pathlib import Path
 import sys
 import time
 
@@ -49,7 +51,17 @@ CHECKS = [
      lambda r: json.dumps(json.loads(r)["summary"])),
     ("composer.json (both registries)", lambda: S.wpackagist_parse_composer_json(COMPOSER),
      lambda r: json.dumps(json.loads(r)["summary"]["by_registry"])),
+    ("audit project (composer.lock)", lambda: audit_project(),
+     lambda r: json.loads(r)["packages"]["wp-plugin/woocommerce"]["status"]),
 ]
+
+
+async def audit_project():
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, "composer.json").write_text('{"require": {"wp-plugin/woocommerce": "^9.1"}}')
+        Path(d, "composer.lock").write_text(
+            '{"packages": [{"name": "wp-plugin/woocommerce", "version": "9.1.0"}]}')
+        return await S.wpackagist_audit_project(d)
 
 
 async def expect_error(name, coro_fn, needle):

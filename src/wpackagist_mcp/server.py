@@ -16,6 +16,7 @@ import html
 import json
 import os
 import re
+from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 from urllib.parse import quote
 
@@ -54,6 +55,7 @@ MAX_CONCURRENCY = 8
 MAX_BULK = 20
 MAX_COMPOSER_DEPS = 200
 MAX_COMPOSER_JSON_CHARS = 500_000
+MAX_COMPOSER_FILE_BYTES = 20_000_000
 
 Registry = Literal["wpackagist", "wp-packages"]
 PackageType = Literal["plugin", "theme"]
@@ -84,8 +86,9 @@ mcp = FastMCP(
         "Two registries are supported: 'wpackagist' (wpackagist.org, names like "
         "wpackagist-plugin/akismet) and 'wp-packages' (wp-packages.org, names like "
         "wp-plugin/akismet). Full package names select the registry automatically; "
-        "otherwise pass registry. For a composer.json, use wpackagist_parse_composer_json, "
-        "which handles both registries at once."
+        "otherwise pass registry. To audit a project on this machine, use wpackagist_audit_project "
+        "with its path: it reads composer.json and composer.lock itself, so it knows the exact "
+        "installed versions. Use wpackagist_parse_composer_json only for pasted composer.json text."
     ),
     log_level=_log_level(),  # type: ignore[arg-type]
 )
@@ -799,6 +802,166 @@ async def wpackagist_check_updates(
     })
 
 
+def _entries_from_json(data: Dict[str, Any], include_dev: bool) -> List[Dict[str, Any]]:
+    """WordPress dependencies declared in a decoded composer.json."""
+    entries: List[Dict[str, Any]] = []
+    for source in ("require", "require-dev") if include_dev else ("require",):
+        deps = data.get(source)
+        for pkg, constraint in (deps.items() if isinstance(deps, dict) else ()):
+            reg, ptype, slug = parse_package_name(str(pkg))
+            if reg is None or ptype is None:
+                continue
+            entries.append({
+                "item": (reg, ptype, slug),
+                "package": package_name(reg, ptype, slug),
+                "constraint": constraint if isinstance(constraint, str) else None,
+                "source": source,
+            })
+    return entries
+
+
+def _is_dev_version(v: str) -> bool:
+    v = v.strip().lower()
+    return v.startswith("dev-") or v.endswith("-dev")
+
+
+def _constraint_status(c: Optional[str], info: Dict[str, Any], newest: Optional[str]) -> Dict[str, Any]:
+    """Compare with the constraint only (no composer.lock): its lower bound stands in for the installed version."""
+    latest = info["latest"]
+    understood = bool(c) and parse_constraint(c) is not None  # type: ignore[arg-type]
+    lower = constraint_lower_bound(c) if understood else None  # type: ignore[arg-type]
+    allows = satisfies(latest, c) if understood else None  # type: ignore[arg-type]
+    upd = version_gt(latest, lower) if lower else None
+    if c is None:
+        status = "constraint is not a string; showing latest"
+    elif c.strip().lower().startswith("dev-") or "#" in c:
+        status = "tracks a dev branch/commit; compare manually"
+    elif not understood:
+        status = "constraint not understood; compare manually"
+    elif allows is False and lower and version_gt(lower, latest):
+        status = "constraint asks for a version newer than the latest release"
+    elif allows is False:
+        status = "latest is OUTSIDE the constraint: widen it to upgrade"
+        if newest and lower and version_gt(newest, lower):
+            status += f" (newest it allows: {newest})"
+    elif upd:
+        status = "newer version allowed by constraint: run composer update"
+    elif info["behind"]:
+        status = _behind_status(info)
+    elif lower:
+        status = "up to date"
+    else:
+        status = "unpinned: showing latest"
+    return {
+        "constraint_lower_bound": lower,
+        "constraint_allows_latest": allows,
+        "update_available": upd,
+        "status": status,
+    }
+
+
+def _locked_status(
+    c: Optional[str], installed: Optional[str], info: Dict[str, Any], newest: Optional[str]
+) -> Dict[str, Any]:
+    """Compare the exact version in composer.lock with the latest release and the constraint."""
+    latest = info["latest"]
+    allows = satisfies(latest, c) if c else None
+    upd: Optional[bool] = None
+    if installed is None:
+        status = "in composer.json but not in composer.lock: run composer update"
+    elif _is_dev_version(installed):
+        status = "tracks a dev branch/commit; compare manually"
+    elif parse_version(installed) is None:
+        status = "installed version not understood; compare manually"
+    else:
+        upd = version_gt(latest, installed)
+        if version_gt(installed, latest):
+            status = "installed version is newer than the latest release"
+        elif not upd:
+            status = _behind_status(info) if info["behind"] else "up to date"
+        elif c is None:
+            status = "update available"
+        elif allows is None:
+            status = "update available, but the constraint was not understood"
+        elif allows:
+            status = "update available: run composer update"
+        elif newest and version_gt(newest, installed):
+            status = f"composer update gives {newest}; widen the constraint to get {latest}"
+        else:
+            status = f"newest its constraint allows; widen it to get {latest}"
+    return {"constraint_allows_latest": allows, "update_available": upd, "status": status}
+
+
+async def _audit(entries: List[Dict[str, Any]], project: Any, locked: bool = False) -> Dict[str, Any]:
+    """Look up every entry and compare. With locked=True, entries carry an 'installed' version."""
+    if len(entries) > MAX_COMPOSER_DEPS:
+        raise ToolError(f"Too many WordPress dependencies ({len(entries)}); the limit is {MAX_COMPOSER_DEPS}.")
+    names = [e["package"] for e in entries]
+    valid = []
+    report: Dict[str, Any] = {}
+    for e in entries:
+        e["key"] = e["package"] if names.count(e["package"]) == 1 else f'{e["package"]} ({e["source"]})'
+        if not _SLUG_RE.match(e["item"][2]):
+            report[e["key"]] = {"source": e["source"], "error": "Invalid package slug."}
+        else:
+            valid.append(e)
+    unique = list(dict.fromkeys(e["item"] for e in valid))
+    by_item = dict(zip(unique, await fetch_many(unique)))
+
+    for e in valid:
+        pkg, c, installed = by_item[e["item"]], e["constraint"], e.get("installed")
+        base: Dict[str, Any] = {"constraint": c, "source": e["source"]}
+        if locked:
+            base["installed_version"] = installed
+        if isinstance(pkg, BaseException):
+            report[e["key"]] = {**base, "error": _error_text(pkg)}  # type: ignore[arg-type]
+            continue
+        info = summarize(pkg)
+        if not info["latest"]:
+            report[e["key"]] = {**base, "error": "No stable releases."}
+            continue
+        newest = next((v for v in info["stable"] if satisfies(v, c)), None) if c else None
+        if locked:
+            result = _locked_status(c, installed, info, newest)
+            if c and installed and not _is_dev_version(installed) and satisfies(installed, c) is False:
+                info["warnings"].append(
+                    f"composer.lock has {installed}, which does not match the constraint {c} in "
+                    "composer.json. The lock file is out of date: run composer update for this package."
+                )
+        else:
+            result = _constraint_status(c, info, newest)
+        report[e["key"]] = {
+            **base,
+            "latest_version": info["latest"],
+            "newest_in_constraint": newest,
+            "latest_released": info["latest_released"] or "unknown",
+            **result,
+            **_extras(info),
+        }
+
+    regs = [e["item"][0] for e in entries]
+    rows = list(report.values())
+    summary: Dict[str, Any] = {
+        "project": project,
+        "total_wordpress_deps": len(entries),
+        "by_registry": {r: regs.count(r) for r in ("wpackagist", "wp-packages") if r in regs},
+        "updates_available": sum(1 for r in rows if r.get("update_available") is True),
+        "outside_constraint": sum(1 for r in rows if r.get("constraint_allows_latest") is False),
+        "registry_behind": sum(1 for r in rows if "wordpress_org_version" in r),
+        "up_to_date": sum(1 for r in rows if r.get("status") == "up to date"),
+        "errors": sum(1 for r in rows if "error" in r),
+    }
+    if locked:
+        summary["not_in_lock"] = sum(1 for e in entries if e.get("installed") is None)
+    return {"summary": summary, "packages": report}
+
+
+_NO_DEPS_NOTE = (
+    "No WordPress registry dependencies found. Names must start with "
+    "wpackagist-plugin/, wpackagist-theme/, wp-plugin/ or wp-theme/."
+)
+
+
 @mcp.tool(
     name="wpackagist_parse_composer_json",
     title="Audit a composer.json's WordPress dependencies",
@@ -817,11 +980,11 @@ async def wpackagist_parse_composer_json(
     include_dev: Annotated[bool, Field(description="Also check require-dev")] = False,
 ) -> str:
     """
-    Audit every wpackagist-plugin/*, wpackagist-theme/*, wp-plugin/* and wp-theme/*
-    dependency in a composer.json (both registries in one pass). For each it reports the
-    constraint, its lower bound, the latest stable version, whether the constraint already
-    allows that version (so 'composer update' gets it), and whether the latest is newer
-    than the constraint's lower bound.
+    Audit the WordPress dependencies in pasted composer.json text (both registries in one
+    pass). For each it reports the constraint, its lower bound, the latest stable version, the
+    newest version the constraint allows, and whether the latest is newer than the lower bound.
+    The installed versions are unknown here: for a project on this machine use
+    wpackagist_audit_project, which reads composer.lock.
     """
     try:
         data = json.loads(composer_json)
@@ -829,113 +992,126 @@ async def wpackagist_parse_composer_json(
         raise ToolError(f"Invalid JSON: {e}")
     if not isinstance(data, dict):
         raise ToolError("composer.json must be a JSON object.")
-
-    def section(key: str) -> Dict[str, Any]:
-        value = data.get(key)
-        return value if isinstance(value, dict) else {}
-
-    sources = [("require", section("require"))]
-    if include_dev:
-        sources.append(("require-dev", section("require-dev")))
-
-    entries: List[Dict[str, Any]] = []
-    for source, deps in sources:
-        for pkg, constraint in deps.items():
-            reg, ptype, slug = parse_package_name(str(pkg))
-            if reg is None or ptype is None:
-                continue
-            entries.append({
-                "item": (reg, ptype, slug),
-                "package": package_name(reg, ptype, slug),
-                "constraint": constraint if isinstance(constraint, str) else None,
-                "source": source,
-            })
-
+    project = data.get("name", "unknown")
+    entries = _entries_from_json(data, include_dev)
     if not entries:
         return _dump({
-            "summary": {"project": data.get("name", "unknown"), "total_wordpress_deps": 0},
+            "summary": {"project": project, "total_wordpress_deps": 0},
             "packages": {},
-            "note": (
-                "No WordPress registry dependencies found. Names must start with "
-                "wpackagist-plugin/, wpackagist-theme/, wp-plugin/ or wp-theme/."
-                + ("" if include_dev else " Pass include_dev=true to scan require-dev.")
-            ),
+            "note": _NO_DEPS_NOTE + ("" if include_dev else " Pass include_dev=true to scan require-dev."),
         })
-    if len(entries) > MAX_COMPOSER_DEPS:
-        raise ToolError(f"Too many WordPress dependencies ({len(entries)}); the limit is {MAX_COMPOSER_DEPS}.")
+    return _dump(await _audit(entries, project))
 
-    names = [e["package"] for e in entries]
-    for e in entries:
-        e["key"] = e["package"] if names.count(e["package"]) == 1 else f'{e["package"]} ({e["source"]})'
-    valid = []
-    report: Dict[str, Any] = {}
-    for e in entries:
-        if not _SLUG_RE.match(e["item"][2]):
-            report[e["key"]] = {"source": e["source"], "error": "Invalid package slug."}
-        else:
-            valid.append(e)
-    unique = list(dict.fromkeys(e["item"] for e in valid))
-    by_item = dict(zip(unique, await fetch_many(unique)))
 
-    for e in valid:
-        pkg = by_item[e["item"]]
-        base: Dict[str, Any] = {"constraint": e["constraint"], "source": e["source"]}
-        if isinstance(pkg, BaseException):
-            report[e["key"]] = {**base, "error": _error_text(pkg)}  # type: ignore[arg-type]
+def _read_composer_file(path: Path) -> Optional[Dict[str, Any]]:
+    """Decode a composer.json/composer.lock, or None if it doesn't exist. Errors never quote its contents."""
+    try:
+        if not path.is_file():
+            return None
+        if path.stat().st_size > MAX_COMPOSER_FILE_BYTES:
+            raise ToolError(f"{path} is too large.")
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except OSError as e:
+        raise ToolError(f"Cannot read {path}: {e.strerror or type(e).__name__}")
+    except (ValueError, RecursionError):
+        raise ToolError(f"{path} is not valid JSON.")
+    if not isinstance(data, dict):
+        raise ToolError(f"{path} must contain a JSON object.")
+    return data
+
+
+def _locked_packages(lock: Dict[str, Any], section: str) -> Dict[str, Tuple[Tuple[str, str, str], str]]:
+    """WordPress packages in one composer.lock section: {package: (item, version)}."""
+    found: Dict[str, Tuple[Tuple[str, str, str], str]] = {}
+    packages = lock.get(section)
+    for p in packages if isinstance(packages, list) else ():
+        name, version = (p.get("name"), p.get("version")) if isinstance(p, dict) else (None, None)
+        if not isinstance(name, str) or not isinstance(version, str):
             continue
-        info = summarize(pkg)
-        latest = info["latest"]
-        if not latest:
-            report[e["key"]] = {**base, "error": "No stable releases."}
-            continue
-        c = e["constraint"]
-        understood = bool(c) and parse_constraint(c) is not None
-        lower = constraint_lower_bound(c) if understood else None
-        allows = satisfies(latest, c) if understood else None
-        upd = version_gt(latest, lower) if lower else None
-        if c is None:
-            status = "constraint is not a string; showing latest"
-        elif c.strip().lower().startswith("dev-") or "#" in c:
-            status = "tracks a dev branch/commit; compare manually"
-        elif not understood:
-            status = "constraint not understood; compare manually"
-        elif allows is False and lower and version_gt(lower, latest):
-            status = "constraint asks for a version newer than the latest release"
-        elif allows is False:
-            status = "latest is OUTSIDE the constraint: widen it to upgrade"
-        elif upd:
-            status = "newer version allowed by constraint: run composer update"
-        elif info["behind"]:
-            status = _behind_status(info)
-        elif lower:
-            status = "up to date"
-        else:
-            status = "unpinned: showing latest"
-        report[e["key"]] = {
-            **base,
-            "constraint_lower_bound": lower,
-            "latest_version": latest,
-            "latest_released": info["latest_released"] or "unknown",
-            "constraint_allows_latest": allows,
-            "update_available": upd,
-            "status": status,
-            **_extras(info),
+        reg, ptype, slug = parse_package_name(name)
+        if reg and ptype:
+            found[package_name(reg, ptype, slug)] = ((reg, ptype, slug), version)
+    return found
+
+
+@mcp.tool(
+    name="wpackagist_audit_project",
+    title="Audit a Composer project's installed WordPress plugins and themes",
+    annotations=_READ_ONLY,
+    structured_output=False,
+)
+async def wpackagist_audit_project(
+    path: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=4096,
+            description=(
+                "Absolute path of the project folder that holds composer.json / composer.lock "
+                "(or of either file). For Bedrock this is the Bedrock root."
+            ),
+        ),
+    ],
+    include_dev: Annotated[bool, Field(description="Also check dev packages")] = False,
+) -> str:
+    """
+    Audit the WordPress plugins and themes of a Composer project on this machine. Reads
+    composer.lock for the exact installed versions and composer.json for the constraints, so
+    there is no need to paste either file. For each package it reports the installed version,
+    the latest stable version, the newest version the constraint allows (what 'composer update'
+    would install) and what to do. Without a composer.lock it falls back to the constraints.
+    Only those two files are read, and nothing is changed.
+    """
+    try:
+        root = Path(path.strip()).expanduser()
+    except RuntimeError:
+        raise ToolError("Could not resolve '~' in the path. Pass an absolute path.")
+    if not root.is_absolute():
+        raise ToolError("Pass an absolute path to the project folder.")
+    if root.name in ("composer.json", "composer.lock"):
+        root = root.parent
+    data = _read_composer_file(root / "composer.json")
+    lock = _read_composer_file(root / "composer.lock")
+    if data is None and lock is None:
+        raise ToolError(f"No composer.json or composer.lock found in {root}.")
+
+    project = (data or {}).get("name", "unknown")
+    main_locked = _locked_packages(lock or {}, "packages")
+    dev_locked = _locked_packages(lock or {}, "packages-dev")
+    locked = {**dev_locked, **main_locked}
+
+    entries = _entries_from_json(data or {}, include_dev)
+    declared = {e["package"] for e in _entries_from_json(data or {}, True)}
+    for e in entries:
+        e["installed"] = locked[e["package"]][1] if e["package"] in locked else None
+    for name, (item, version) in (locked if include_dev else main_locked).items():
+        if name not in declared:
+            entries.append({
+                "item": item,
+                "package": name,
+                "constraint": None,
+                "source": "composer.lock" if data is None else "transitive",
+                "installed": version,
+            })
+    included = {e["package"] for e in entries}
+    skipped = len((declared | set(dev_locked)) - included)
+
+    if entries:
+        out = await _audit(entries, project, locked=lock is not None)
+    else:
+        out = {
+            "summary": {"project": project, "total_wordpress_deps": 0},
+            "packages": {},
+            "note": _NO_DEPS_NOTE,
         }
-
-    regs = [e["item"][0] for e in entries]
-    return _dump({
-        "summary": {
-            "project": data.get("name", "unknown"),
-            "total_wordpress_deps": len(entries),
-            "by_registry": {r: regs.count(r) for r in ("wpackagist", "wp-packages") if r in regs},
-            "updates_available": sum(1 for r in report.values() if r.get("update_available") is True),
-            "outside_constraint": sum(1 for r in report.values() if r.get("constraint_allows_latest") is False),
-            "registry_behind": sum(1 for r in report.values() if "wordpress_org_version" in r),
-            "up_to_date": sum(1 for r in report.values() if r.get("status") == "up to date"),
-            "errors": sum(1 for r in report.values() if "error" in r),
-        },
-        "packages": report,
-    })
+    if skipped:
+        out["summary"]["dev_packages_skipped"] = skipped
+    if lock is None and entries:
+        out["note"] = (
+            "No composer.lock found, so the installed versions are unknown: each constraint's "
+            "lower bound is used instead."
+        )
+    return _dump(out)
 
 
 # ---------------------------------------------------------------------------

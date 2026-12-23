@@ -107,13 +107,27 @@ Keyword search of WordPress.org plugins and themes (`query`, `package_type`: `pl
 ### `wpackagist_check_updates`
 Compares installed versions with the latest stable versions. Items look like `woocommerce:8.4.0`, `theme:astra:4.1.0` or `wp-plugin/akismet:5.3`.
 
+### `wpackagist_audit_project`
+Audits a Composer project on your machine. Pass its folder as an absolute `path` (for Bedrock, the Bedrock root), and `include_dev: true` to include dev packages. It reads `composer.lock` for the exact installed versions and `composer.json` for the constraints, so you don't paste anything. It reads only those two files and changes nothing.
+
+| Field | Meaning |
+|---|---|
+| `installed_version` | The version in `composer.lock` |
+| `newest_in_constraint` | The newest stable version your constraint allows, which is what `composer update` would install |
+| `latest_version` | Latest stable release |
+| `update_available` | Whether the latest is newer than the installed version |
+| `status` | What to do, e.g. `composer update gives 9.9.8; widen the constraint to get 11.4.1` |
+
+It also points out packages missing from the lock file and locked versions that don't match `composer.json`. Without a `composer.lock`, it falls back to the constraints. Other packages' requirements, such as PHP or WordPress versions, aren't checked.
+
 ### `wpackagist_parse_composer_json`
-Pass the contents of a `composer.json` (and `include_dev: true` to include `require-dev`). For every `wpackagist-*` and `wp-*` dependency it reports:
+For pasted text, when the project isn't on the same machine. Pass the contents of a `composer.json` (and `include_dev: true` to include `require-dev`). For every `wpackagist-*` and `wp-*` dependency it reports:
 
 | Field | Meaning |
 |---|---|
 | `constraint_lower_bound` | The constraint's lower bound (`^9.0` → `9.0`, `~8.4.0 \|\| ^16.0` → `16.0`) |
 | `latest_version` | Latest stable release |
+| `newest_in_constraint` | The newest stable version the constraint allows |
 | `constraint_allows_latest` | Whether `composer update` can already install the latest, or you need to widen the constraint |
 | `update_available` | Whether the latest is newer than the lower bound |
 
@@ -121,6 +135,7 @@ It handles `^`, `~`, `>=`, `<`, `!=`, wildcards (`1.2.*`), AND (space or comma) 
 
 ### Example prompts
 - *"What's the latest WooCommerce on wp-packages?"*
+- *"Which WordPress plugins in ~/Sites/acme/bedrock are outdated?"*
 - *"Check my composer.json for outdated WordPress plugins"* (then paste the file)
 - *"Are woocommerce 8.4.0, akismet 5.2 and wordfence 7.10 up to date?"*
 
