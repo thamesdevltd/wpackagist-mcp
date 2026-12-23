@@ -56,7 +56,7 @@ Or add it to a project's `.mcp.json`:
 }
 ```
 
-To pin a release, use `wpackagist-mcp@1.0.0`. To run the latest unreleased code: `uvx --from git+https://github.com/thamesdevltd/wpackagist-mcp wpackagist-mcp`.
+To pin a release, use `wpackagist-mcp@1.0.1`. To run the latest unreleased code: `uvx --from git+https://github.com/thamesdevltd/wpackagist-mcp wpackagist-mcp`.
 
 ### With pip
 
@@ -162,7 +162,9 @@ It handles `^`, `~`, `>=`, `<`, `!=`, wildcards (`1.2.*`), AND (space or comma) 
 
 ## Notes and limits
 
-- **Release dates:** for WPackagist packages, only the latest version has a date (WordPress.org doesn't publish per-version dates). wp-packages.org timestamps record when the mirror imported a package, not when it was released, so they're shown as `unknown`.
+- **Which version is "latest":** the one WordPress.org declares stable. If a newer tag exists that hasn't been declared stable, it's mentioned in `warnings`.
+- **wp-packages.org can lag behind:** some plugins don't tag every release, and those releases are missing there. Results for `wp-plugin/*` and `wp-theme/*` are compared with WordPress.org; when it has a newer version you get `wordpress_org_version` and a warning. Closed plugins are flagged too.
+- **Release dates:** only the latest version has a date (WordPress.org doesn't publish per-version dates). Otherwise it's shown as `unknown`.
 - **Concurrency:** at most 8 upstream requests run at once. `composer.json` audits are capped at 200 WordPress dependencies.
 - **Logging:** set `WPACKAGIST_MCP_LOG_LEVEL=INFO` to see request logs on stderr (default `WARNING`).
 
