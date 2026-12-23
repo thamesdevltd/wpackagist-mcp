@@ -16,6 +16,7 @@ import html
 import json
 import os
 import re
+from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 from urllib.parse import quote
@@ -43,6 +44,7 @@ from .versions import (
 WPACKAGIST_BASE = "https://wpackagist.org"
 WP_PACKAGES_BASE = "https://wp-packages.org"
 WORDPRESS_API_BASE = "https://api.wordpress.org"
+PACKAGIST_REPO_BASE = "https://repo.packagist.org"
 PROJECT_URL = "https://github.com/thamesdevltd/wpackagist-mcp"
 
 HTTP_TIMEOUT = 20.0
@@ -66,6 +68,16 @@ VENDORS: Dict[Tuple[str, str], str] = {
     ("wp-packages", "plugin"): "wp-plugin",
     ("wp-packages", "theme"): "wp-theme",
 }
+# WordPress core packages on packagist.org. Metapackages first: when several are locked, the
+# first match is the one a project requires directly.
+CORE_PACKAGES = (
+    "roots/wordpress",
+    "johnpbloch/wordpress",
+    "roots/wordpress-full",
+    "roots/wordpress-no-content",
+    "johnpbloch/wordpress-core",
+)
+STALE_YEARS = 2
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
 # ---------------------------------------------------------------------------
@@ -275,6 +287,11 @@ def _closed_text(name: str, body: Dict[str, Any]) -> str:
     )
 
 
+def _version_or_none(v: Any) -> Optional[str]:
+    """wordpress.org sends false (or '') for requirements the author didn't fill in."""
+    return v if isinstance(v, str) and parse_version(v) else None
+
+
 def _parse_wporg(name: str, resp: httpx.Response) -> Dict[str, Any]:
     """Parse a wordpress.org info response. Raises ClosedError / NotFoundError / httpx errors."""
     if resp.status_code == 404:
@@ -303,6 +320,12 @@ def _parse_wporg(name: str, resp: httpx.Response) -> Dict[str, Any]:
         "versions": versions,
         "latest_time": data.get("last_updated"),
         "api_latest": api_latest,
+        "requirements": {
+            "version": api_latest,
+            "php": _version_or_none(data.get("requires_php")),
+            "wordpress": _version_or_none(data.get("requires")),
+            "tested_up_to": _version_or_none(data.get("tested")),
+        },
         "notes": [],
     }
 
@@ -332,7 +355,8 @@ async def fetch_package(
     """
     Fetch one package. Returns:
         {"versions": {ver: {"download_url": str}}, "latest_time": str|None,
-         "api_latest": str|None (the version wordpress.org declares stable), "notes": [str]}
+         "api_latest": str|None (the version wordpress.org declares stable),
+         "requirements": dict|None (PHP/WordPress needs of api_latest), "notes": [str]}
     Raises PackageError / httpx errors.
     """
     name = package_name(registry, pkg_type, slug)
@@ -384,8 +408,65 @@ async def fetch_package(
         "versions": versions,
         "latest_time": wporg["latest_time"] if wporg else None,
         "api_latest": wporg["api_latest"] if wporg else None,
+        "requirements": wporg["requirements"] if wporg else None,
         "notes": notes,
     }
+
+
+async def fetch_core(client: httpx.AsyncClient, name: str) -> Dict[str, Any]:
+    """Fetch a WordPress core package from packagist.org, in the same shape as fetch_package."""
+    primary, check = await asyncio.gather(
+        get_with_retry(client, f"{PACKAGIST_REPO_BASE}/p2/{name}.json"),
+        get_with_retry(
+            client, f"{WORDPRESS_API_BASE}/core/version-check/1.7/", retries=1, timeout=COMPARE_TIMEOUT
+        ),
+        return_exceptions=True,
+    )
+    if isinstance(primary, BaseException):
+        raise primary
+    primary.raise_for_status()
+    data = _json(primary)
+    packages = data.get("packages") if isinstance(data, dict) else None
+    entries = packages.get(name) if isinstance(packages, dict) else None
+    if not isinstance(entries, list):
+        raise PackageError(f"packagist.org returned unexpected metadata for {name}.")
+    versions = {
+        e["version"]: {"download_url": ""}
+        for e in entries
+        if isinstance(e, dict) and isinstance(e.get("version"), str)
+    }
+    requirements = None  # best effort: the PHP version the current WordPress release needs
+    try:
+        if isinstance(check, BaseException):
+            raise check
+        offer = check.json()["offers"][0]
+        requirements = {
+            "version": offer["version"],
+            "php": _version_or_none(offer.get("php_version")),
+            "wordpress": None,
+            "tested_up_to": None,
+        }
+    except Exception:
+        pass
+    return {
+        "versions": versions, "latest_time": None, "api_latest": None,
+        "requirements": requirements, "notes": [],
+    }
+
+
+def _today() -> date:
+    return date.today()
+
+
+def _stale_warning(last_updated: Any) -> Optional[str]:
+    """wordpress.org dates look like '2026-12-08 11:33am GMT' (plugins) or '2026-12-16' (themes)."""
+    try:
+        day = date.fromisoformat(str(last_updated)[:10])
+    except ValueError:
+        return None
+    if (_today() - day).days < STALE_YEARS * 365:
+        return None
+    return f"Not updated since {day} (over {STALE_YEARS} years): it may be abandoned."
 
 
 def summarize(pkg: Dict[str, Any]) -> Dict[str, Any]:
@@ -397,6 +478,9 @@ def summarize(pkg: Dict[str, Any]) -> Dict[str, Any]:
     stable = [v for v in ordered if not is_prerelease(v)]
     latest = stable[0] if stable else None
     warnings = list(pkg["notes"])
+    stale = _stale_warning(pkg["latest_time"])
+    if stale:
+        warnings.append(stale)
     behind = None
 
     declared = pkg["api_latest"]
@@ -427,6 +511,7 @@ def summarize(pkg: Dict[str, Any]) -> Dict[str, Any]:
         else None,
         "latest_released": pkg["latest_time"] if released else None,
         "behind": behind,
+        "requirements": pkg["requirements"],
         "warnings": warnings,
     }
 
@@ -439,6 +524,131 @@ def _extras(info: Dict[str, Any]) -> Dict[str, Any]:
     if info["warnings"]:
         out["warnings"] = info["warnings"]
     return out
+
+
+# ---------------------------------------------------------------------------
+# PHP / WordPress compatibility
+# ---------------------------------------------------------------------------
+
+_PLAIN_VERSION_RE = re.compile(r"^\s*=?=?\s*v?\d+(\.\d+){1,3}\s*$", re.IGNORECASE)
+
+
+def _environment(
+    data: Dict[str, Any], lock: Dict[str, Any], php_arg: Optional[str], wp_arg: Optional[str]
+) -> Dict[str, Any]:
+    """
+    Work out the project's PHP and WordPress versions. '*_exact' is False when only a minimum
+    is known (require.php '>=8.2'): the server may well run something newer.
+    """
+    def table(d: Any, key: str) -> Dict[str, Any]:
+        value = d.get(key) if isinstance(d, dict) else None
+        return value if isinstance(value, dict) else {}
+
+    def first(options: List[Tuple[Any, str]]) -> Tuple[Optional[str], bool, Optional[str]]:
+        """First usable (version or constraint, source) as (version, exact, source)."""
+        for value, source in options:
+            if not isinstance(value, str):
+                continue
+            if _PLAIN_VERSION_RE.match(value):
+                return value.strip().lstrip("=").strip(), True, source
+            lower = constraint_lower_bound(value)
+            if lower:
+                return lower, False, f"{source} ({value})"
+        return None, False, None
+
+    for arg, label in ((php_arg, "php_version"), (wp_arg, "wp_version")):
+        if arg is not None and not parse_version(arg):
+            raise ToolError(f"{label} must be a version number such as 8.2, not {arg!r}.")
+
+    require = table(data, "require")
+    core = _core_package(data, lock)
+    php, php_exact, php_source = (php_arg, True, "php_version argument") if php_arg else first([
+        (table(table(data, "config"), "platform").get("php"), "composer.json config.platform.php"),
+        (table(lock, "platform-overrides").get("php"), "composer.lock platform-overrides"),
+        (require.get("php"), "composer.json require.php"),
+        (table(lock, "platform").get("php"), "composer.lock platform"),
+    ])
+    wp, wp_exact, wp_source = (wp_arg, True, "wp_version argument") if wp_arg else first(
+        [] if core is None
+        else [(core["installed"], f"composer.lock {core['package']}")] if core["installed"]
+        else [(core["constraint"], f"composer.json {core['package']}")]
+    )
+    return {
+        "php": php, "php_exact": php_exact, "php_source": php_source,
+        "wordpress": wp, "wordpress_exact": wp_exact, "wordpress_source": wp_source,
+    }
+
+
+def _compatibility(req: Optional[Dict[str, Any]], env: Dict[str, Any], core: bool = False) -> Dict[str, Any]:
+    """
+    Compare a release's stated requirements with the project. compatible is True only when every
+    stated requirement was checked and met, False when one certainly isn't, else None (unknown).
+    """
+    if not req:
+        return {"compatible": None, "issues": ["Requirements could not be loaded."]}
+    issues: List[str] = []
+    results: List[Optional[bool]] = []
+    checks = [("PHP", req["php"], "php")] + ([] if core else [("WordPress", req["wordpress"], "wordpress")])
+    for label, need, key in checks:
+        have = env[key]
+        if need is None:
+            continue
+        if have is None:
+            results.append(None)
+            issues.append(f"needs {label} {need} or newer; the project's {label} version is unknown")
+        elif not version_gt(need, have):
+            results.append(True)
+        elif env[f"{key}_exact"] and not need.startswith(have + "."):  # '8.2' may be 8.2.1
+            results.append(False)
+            issues.append(f"needs {label} {need} or newer; the project has {have}")
+        else:
+            results.append(None)
+            arg = "php_version" if key == "php" else "wp_version"
+            issues.append(
+                f"needs {label} {need} or newer; the project allows {label} {have}. "
+                f"Check the version the server runs, or pass {arg}"
+            )
+    compatible = False if False in results else None if None in results or not results else True
+    if not results:
+        issues.append("the author states no PHP" + ("" if core else " or WordPress") + " requirement")
+    out: Dict[str, Any] = {"checked_version": req["version"], "compatible": compatible}
+    if not core:
+        tested, have = parse_version(req["tested_up_to"] or ""), parse_version(env["wordpress"] or "")
+        ok = None
+        if tested and have:  # 7.1.3 counts as tested when 'tested up to' is 7.1
+            ok = have[0][:2] <= tested[0][:2]
+            if not ok:
+                issues.append(
+                    f"only tested up to WordPress {req['tested_up_to']}; the project has {env['wordpress']}"
+                )
+        out["tested_with_your_wordpress"] = ok
+    if issues:
+        out["issues"] = issues
+    return out
+
+
+def _with_compatibility(row: Dict[str, Any], info: Dict[str, Any], env: Dict[str, Any], core: bool = False) -> Dict[str, Any]:
+    """Add the compatibility result, and make sure 'update' advice never hides a problem."""
+    compat = _compatibility(info["requirements"], env, core)
+    row["compatibility"] = compat
+    if row.get("update_available") and "status" in row and info["requirements"]:
+        version = compat["checked_version"]
+        if compat["compatible"] is False:
+            row["status"] += f". NOT compatible: {version} {compat['issues'][0]}"
+        elif compat["compatible"] is None and any("project allows" in i for i in compat["issues"]):
+            row["status"] += f". First check compatibility: {version} {compat['issues'][0]}"
+    return row
+
+
+def _compat_counts(rows: List[Dict[str, Any]]) -> Dict[str, int]:
+    compat = [r["compatibility"] for r in rows if "compatibility" in r]
+    return {
+        "incompatible": sum(1 for c in compat if c["compatible"] is False),
+        "maybe_incompatible": sum(
+            1 for c in compat if c["compatible"] is None and any("project allows" in i for i in c.get("issues", []))
+        ),
+        "not_tested_with_your_wordpress": sum(1 for c in compat if c.get("tested_with_your_wordpress") is False),
+    }
 
 
 def _behind_status(info: Dict[str, Any]) -> str:
@@ -488,9 +698,13 @@ RegistryArg = Annotated[
         )
     ),
 ]
-PackagesArg = Annotated[
-    List[str],
-    Field(min_length=1, max_length=MAX_BULK),
+PhpArg = Annotated[
+    Optional[str],
+    Field(max_length=32, description="PHP version the site runs, e.g. '8.2', to check compatibility"),
+]
+WpArg = Annotated[
+    Optional[str],
+    Field(max_length=32, description="WordPress version to check compatibility with, e.g. '7.1' (or one you plan to upgrade to)"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -514,7 +728,8 @@ async def wpackagist_get_latest_version(
     Get the latest STABLE version of a WordPress plugin or theme on wpackagist.org or
     wp-packages.org, plus recent versions and the Composer package name to require.
     Pre-releases (alpha/beta/RC) are never reported as latest; a newer pre-release is
-    shown separately as latest_prerelease.
+    shown separately as latest_prerelease. Also shows the PHP and WordPress versions the
+    release needs and the WordPress version it was tested up to.
     """
     try:
         reg, ptype, s = resolve_package(slug, package_type, registry)
@@ -532,6 +747,7 @@ async def wpackagist_get_latest_version(
         "latest_version": info["latest"],
         "latest_released": info["latest_released"] or "unknown",
         "latest_prerelease": info["latest_prerelease"],
+        "requirements": info["requirements"],
         "download_url": pkg["versions"][info["latest"]]["download_url"],
         "recent_versions": info["stable"][:limit],
         "total_stable_versions": len(info["stable"]),
@@ -643,6 +859,7 @@ async def wpackagist_bulk_latest_versions(
             "latest_version": info["latest"],
             "latest_released": info["latest_released"] or "unknown",
             "latest_prerelease": info["latest_prerelease"],
+            "requirements": info["requirements"],
             **_extras(info),
         }
     out: Dict[str, Any] = {"results": results, "queried": len(items)}
@@ -741,8 +958,14 @@ async def wpackagist_check_updates(
         ),
     ],
     registry: RegistryArg = None,
+    php_version: PhpArg = None,
+    wp_version: WpArg = None,
 ) -> str:
-    """Compare installed versions of WordPress plugins/themes with the latest stable release."""
+    """
+    Compare installed versions of WordPress plugins/themes with the latest stable release.
+    Pass php_version and wp_version to also check whether that release supports them.
+    """
+    env = _environment({}, {}, php_version, wp_version)
     parsed: List[Tuple[str, Tuple[str, str, str], Optional[str]]] = []
     results: Dict[str, Any] = {}
     for raw in packages:
@@ -778,6 +1001,7 @@ async def wpackagist_check_updates(
         row: Dict[str, Any] = {
             "latest_version": latest,
             "latest_released": info["latest_released"] or "unknown",
+            "requirements": info["requirements"],
         }
         if installed:
             upd = version_gt(latest, installed)
@@ -789,6 +1013,8 @@ async def wpackagist_check_updates(
             })
         else:
             row["note"] = "No installed version given; showing latest only."
+        if php_version or wp_version:
+            _with_compatibility(row, info, env)
         results[key] = {**row, **_extras(info)}
 
     return _dump({
@@ -796,6 +1022,7 @@ async def wpackagist_check_updates(
             "up_to_date": sum(1 for r in results.values() if r.get("status") == "up to date"),
             "updates_available": sum(1 for r in results.values() if r.get("update_available") is True),
             "registry_behind": sum(1 for r in results.values() if "wordpress_org_version" in r),
+            **(_compat_counts(list(results.values())) if php_version or wp_version else {}),
             "errors": sum(1 for r in results.values() if "error" in r),
         },
         "packages": results,
@@ -892,7 +1119,64 @@ def _locked_status(
     return {"constraint_allows_latest": allows, "update_available": upd, "status": status}
 
 
-async def _audit(entries: List[Dict[str, Any]], project: Any, locked: bool = False) -> Dict[str, Any]:
+def _core_package(data: Dict[str, Any], lock: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The project's WordPress core package as {package, constraint, installed}, or None."""
+    deps: Dict[str, Any] = {}
+    for section in ("require-dev", "require"):
+        if isinstance(data.get(section), dict):
+            deps.update(data[section])
+    locked: Dict[str, str] = {}
+    for section in ("packages-dev", "packages"):
+        for p in lock.get(section) if isinstance(lock.get(section), list) else ():
+            if isinstance(p, dict) and isinstance(p.get("name"), str) and isinstance(p.get("version"), str):
+                locked[p["name"].lower()] = p["version"]
+    for name in [n for n in CORE_PACKAGES if n in deps] + [n for n in CORE_PACKAGES if n in locked]:
+        constraint = deps.get(name)
+        return {
+            "package": name,
+            "constraint": constraint if isinstance(constraint, str) else None,
+            "installed": locked.get(name),
+        }
+    return None
+
+
+async def _audit_core(core: Dict[str, Any], env: Dict[str, Any], locked: bool) -> Dict[str, Any]:
+    """Compare the project's WordPress core with the latest release and its own branch."""
+    c, installed = core["constraint"], core["installed"]
+    base: Dict[str, Any] = {"package": core["package"], "constraint": c}
+    if locked:
+        base["installed_version"] = installed
+    try:
+        async with new_client() as client:
+            info = summarize(await fetch_core(client, core["package"]))
+    except Exception as e:
+        return {**base, "error": _error_text(e)}
+    if not info["latest"]:
+        return {**base, "error": "No stable releases."}
+    newest = next((v for v in info["stable"] if satisfies(v, c)), None) if c else None
+    result = _locked_status(c, installed, info, newest) if locked else _constraint_status(c, info, newest)
+    # Older branches keep getting security fixes, so point at the newest patch of the current one.
+    current = parse_version((installed if locked else result["constraint_lower_bound"]) or "")
+    branch = next((v for v in info["stable"] if current and parse_version(v)[0][:2] == current[0][:2]), None)  # type: ignore[index]
+    row = _with_compatibility({
+        **base,
+        "latest_version": info["latest"],
+        "newest_in_constraint": newest,
+        "newest_in_branch": branch,
+        **result,
+    }, info, env, core=True)
+    if branch and current and parse_version(branch) > current and branch != info["latest"]:  # type: ignore[operator]
+        row["status"] += f". {branch} is the newest patch of your current branch"
+    return row
+
+
+async def _audit(
+    entries: List[Dict[str, Any]],
+    project: Any,
+    env: Dict[str, Any],
+    core: Optional[Dict[str, Any]] = None,
+    locked: bool = False,
+) -> Dict[str, Any]:
     """Look up every entry and compare. With locked=True, entries carry an 'installed' version."""
     if len(entries) > MAX_COMPOSER_DEPS:
         raise ToolError(f"Too many WordPress dependencies ({len(entries)}); the limit is {MAX_COMPOSER_DEPS}.")
@@ -906,7 +1190,10 @@ async def _audit(entries: List[Dict[str, Any]], project: Any, locked: bool = Fal
         else:
             valid.append(e)
     unique = list(dict.fromkeys(e["item"] for e in valid))
-    by_item = dict(zip(unique, await fetch_many(unique)))
+    fetched, core_row = await asyncio.gather(
+        fetch_many(unique), _audit_core(core, env, locked) if core else asyncio.sleep(0)
+    )
+    by_item = dict(zip(unique, fetched))
 
     for e in valid:
         pkg, c, installed = by_item[e["item"]], e["constraint"], e.get("installed")
@@ -930,14 +1217,14 @@ async def _audit(entries: List[Dict[str, Any]], project: Any, locked: bool = Fal
                 )
         else:
             result = _constraint_status(c, info, newest)
-        report[e["key"]] = {
+        report[e["key"]] = _with_compatibility({
             **base,
             "latest_version": info["latest"],
             "newest_in_constraint": newest,
             "latest_released": info["latest_released"] or "unknown",
             **result,
             **_extras(info),
-        }
+        }, info, env)
 
     regs = [e["item"][0] for e in entries]
     rows = list(report.values())
@@ -949,11 +1236,16 @@ async def _audit(entries: List[Dict[str, Any]], project: Any, locked: bool = Fal
         "outside_constraint": sum(1 for r in rows if r.get("constraint_allows_latest") is False),
         "registry_behind": sum(1 for r in rows if "wordpress_org_version" in r),
         "up_to_date": sum(1 for r in rows if r.get("status") == "up to date"),
+        **_compat_counts(rows),
         "errors": sum(1 for r in rows if "error" in r),
     }
     if locked:
         summary["not_in_lock"] = sum(1 for e in entries if e.get("installed") is None)
-    return {"summary": summary, "packages": report}
+    out: Dict[str, Any] = {"summary": summary, "environment": env}
+    if core_row:
+        out["wordpress_core"] = core_row
+    out["packages"] = report
+    return out
 
 
 _NO_DEPS_NOTE = (
@@ -978,11 +1270,15 @@ async def wpackagist_parse_composer_json(
         ),
     ],
     include_dev: Annotated[bool, Field(description="Also check require-dev")] = False,
+    php_version: PhpArg = None,
+    wp_version: WpArg = None,
 ) -> str:
     """
     Audit the WordPress dependencies in pasted composer.json text (both registries in one
     pass). For each it reports the constraint, its lower bound, the latest stable version, the
     newest version the constraint allows, and whether the latest is newer than the lower bound.
+    It also covers WordPress core and checks each release against the project's PHP and
+    WordPress versions (taken from the file, or from php_version / wp_version).
     The installed versions are unknown here: for a project on this machine use
     wpackagist_audit_project, which reads composer.lock.
     """
@@ -994,13 +1290,14 @@ async def wpackagist_parse_composer_json(
         raise ToolError("composer.json must be a JSON object.")
     project = data.get("name", "unknown")
     entries = _entries_from_json(data, include_dev)
-    if not entries:
+    env, core = _environment(data, {}, php_version, wp_version), _core_package(data, {})
+    if not entries and not core:
         return _dump({
             "summary": {"project": project, "total_wordpress_deps": 0},
             "packages": {},
             "note": _NO_DEPS_NOTE + ("" if include_dev else " Pass include_dev=true to scan require-dev."),
         })
-    return _dump(await _audit(entries, project))
+    return _dump(await _audit(entries, project, env, core))
 
 
 def _read_composer_file(path: Path) -> Optional[Dict[str, Any]]:
@@ -1053,6 +1350,8 @@ async def wpackagist_audit_project(
         ),
     ],
     include_dev: Annotated[bool, Field(description="Also check dev packages")] = False,
+    php_version: PhpArg = None,
+    wp_version: WpArg = None,
 ) -> str:
     """
     Audit the WordPress plugins and themes of a Composer project on this machine. Reads
@@ -1060,6 +1359,9 @@ async def wpackagist_audit_project(
     there is no need to paste either file. For each package it reports the installed version,
     the latest stable version, the newest version the constraint allows (what 'composer update'
     would install) and what to do. Without a composer.lock it falls back to the constraints.
+    It also covers WordPress core, and checks whether each plugin's latest release supports the
+    project's PHP and WordPress versions. Those are read from the project; composer.json often
+    only gives a minimum PHP, so pass php_version if you know what the server runs.
     Only those two files are read, and nothing is changed.
     """
     network = "Network and device paths are not supported. Pass a local project folder."
@@ -1103,8 +1405,10 @@ async def wpackagist_audit_project(
     included = {e["package"] for e in entries}
     skipped = len((declared | set(dev_locked)) - included)
 
-    if entries:
-        out = await _audit(entries, project, locked=lock is not None)
+    env = _environment(data or {}, lock or {}, php_version, wp_version)
+    core = _core_package(data or {}, lock or {})
+    if entries or core:
+        out = await _audit(entries, project, env, core, locked=lock is not None)
     else:
         out = {
             "summary": {"project": project, "total_wordpress_deps": 0},

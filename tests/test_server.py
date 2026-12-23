@@ -1,6 +1,7 @@
 """Tool tests against a mocked HTTP layer (no network)."""
 
 import json
+from datetime import date
 
 import httpx
 import pytest
@@ -60,6 +61,7 @@ def handler(request: httpx.Request) -> httpx.Response:
 
 @pytest.fixture(autouse=True)
 def mock_http(monkeypatch):
+    monkeypatch.setattr(S, "_today", lambda: date(2026, 12, 23))
     requests.clear()
     monkeypatch.setattr(
         S, "new_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler), headers=S.HTTP_HEADERS)

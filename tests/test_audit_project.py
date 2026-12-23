@@ -1,6 +1,7 @@
 """wpackagist_audit_project: composer.json + composer.lock read from disk (HTTP mocked)."""
 
 import json
+from datetime import date
 
 import httpx
 import pytest
@@ -22,6 +23,7 @@ def handler(request: httpx.Request) -> httpx.Response:
 
 @pytest.fixture(autouse=True)
 def mock_http(monkeypatch):
+    monkeypatch.setattr(S, "_today", lambda: date(2026, 12, 23))
     monkeypatch.setattr(S, "new_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
 

@@ -56,7 +56,7 @@ Or add it to a project's `.mcp.json`:
 }
 ```
 
-To pin a release, use `wpackagist-mcp@1.0.1`. To run the latest unreleased code: `uvx --from git+https://github.com/thamesdevltd/wpackagist-mcp wpackagist-mcp`.
+To pin a release, use `wpackagist-mcp@1.1.0`. To run the latest unreleased code: `uvx --from git+https://github.com/thamesdevltd/wpackagist-mcp wpackagist-mcp`.
 
 ### With pip
 
@@ -79,7 +79,7 @@ Version handling follows Composer's rules:
 - **Pre-releases are never reported as the latest version.** If a newer pre-release exists, it appears separately as `latest_prerelease`.
 
 ### `wpackagist_get_latest_version`
-The latest stable version, recent versions, download URL and the Composer name to require.
+The latest stable version, its PHP and WordPress requirements, recent versions, download URL and the Composer name to require.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -105,7 +105,7 @@ The latest version of up to 20 packages in one call. Duplicates are ignored.
 Keyword search of WordPress.org plugins and themes (`query`, `package_type`: `plugin|theme|any`, `per_page`). Results include `composer_require`, the package name for the chosen `registry`.
 
 ### `wpackagist_check_updates`
-Compares installed versions with the latest stable versions. Items look like `woocommerce:8.4.0`, `theme:astra:4.1.0` or `wp-plugin/akismet:5.3`.
+Compares installed versions with the latest stable versions. Items look like `woocommerce:8.4.0`, `theme:astra:4.1.0` or `wp-plugin/akismet:5.3`. Pass `php_version` and/or `wp_version` to check compatibility too; this works for sites that don't use Composer.
 
 ### `wpackagist_audit_project`
 Audits a Composer project on your machine. Pass its folder as an absolute `path` (for Bedrock, the Bedrock root), and `include_dev: true` to include dev packages. It reads `composer.lock` for the exact installed versions and `composer.json` for the constraints, so you don't paste anything. It reads only those two files and changes nothing. Network paths (`\\server\share`) are refused.
@@ -118,7 +118,20 @@ Audits a Composer project on your machine. Pass its folder as an absolute `path`
 | `update_available` | Whether the latest is newer than the installed version |
 | `status` | What to do, e.g. `composer update gives 9.9.8; widen the constraint to get 11.4.1` |
 
-It also points out packages missing from the lock file and locked versions that don't match `composer.json`. Without a `composer.lock`, it falls back to the constraints. Other packages' requirements, such as PHP or WordPress versions, aren't checked.
+It also points out packages missing from the lock file and locked versions that don't match `composer.json`. Without a `composer.lock`, it falls back to the constraints.
+
+**WordPress core** (`roots/wordpress`, `johnpbloch/wordpress` and similar) is reported in `wordpress_core`, including `newest_in_branch`: the newest patch of the branch you're on, e.g. `6.7.12` for `6.7.1`.
+
+**PHP and WordPress compatibility** is checked for each package:
+
+| Field in `compatibility` | Meaning |
+|---|---|
+| `checked_version` | The release that was checked: the latest one on WordPress.org |
+| `compatible` | `true`: meets every stated requirement. `false`: needs a newer PHP or WordPress. `null`: can't tell |
+| `tested_with_your_wordpress` | Whether the author tested it with your WordPress version (plugins only) |
+| `issues` | What's wrong, e.g. `needs PHP 8.3 or newer; the project has 8.2` |
+
+Your PHP version comes from `config.platform.php`, or the minimum in `require.php`. A minimum like `>=8.2` doesn't say what the server runs, so a mismatch is then reported as "maybe". Pass `php_version` for a definite answer. Pass `wp_version` to check a WordPress upgrade before you do it.
 
 ### `wpackagist_parse_composer_json`
 For pasted text, when the project isn't on the same machine. Pass the contents of a `composer.json` (and `include_dev: true` to include `require-dev`). For every `wpackagist-*` and `wp-*` dependency it reports:
@@ -136,6 +149,7 @@ It handles `^`, `~`, `>=`, `<`, `!=`, wildcards (`1.2.*`), AND (space or comma) 
 ### Example prompts
 - *"What's the latest WooCommerce on wp-packages?"*
 - *"Which WordPress plugins in ~/Sites/acme/bedrock are outdated?"*
+- *"Are the plugins in ~/Sites/acme/bedrock ready for PHP 8.4 and WordPress 7.2?"*
 - *"Check my composer.json for outdated WordPress plugins"* (then paste the file)
 - *"Are woocommerce 8.4.0, akismet 5.2 and wordfence 7.10 up to date?"*
 
@@ -179,6 +193,8 @@ It handles `^`, `~`, `>=`, `<`, `!=`, wildcards (`1.2.*`), AND (space or comma) 
 
 - **Which version is "latest":** the one WordPress.org declares stable. If a newer tag exists that hasn't been declared stable, it's mentioned in `warnings`.
 - **wp-packages.org can lag behind:** some plugins don't tag every release, and those releases are missing there. Results for `wp-plugin/*` and `wp-theme/*` are compared with WordPress.org; when it has a newer version you get `wordpress_org_version` and a warning. Closed plugins are flagged too.
+- **Compatibility is what the author states.** WordPress.org only publishes requirements for the current release, so older versions aren't checked, and a plugin can still break on a version it claims to support. Test on staging.
+- **Abandoned plugins:** anything not updated for 2 years gets a warning.
 - **Release dates:** only the latest version has a date (WordPress.org doesn't publish per-version dates). Otherwise it's shown as `unknown`.
 - **Concurrency:** at most 8 upstream requests run at once. `composer.json` audits are capped at 200 WordPress dependencies.
 - **Logging:** set `WPACKAGIST_MCP_LOG_LEVEL=INFO` to see request logs on stderr (default `WARNING`).
