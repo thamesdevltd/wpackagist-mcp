@@ -51,9 +51,19 @@ CHECKS = [
      lambda r: json.dumps(json.loads(r)["summary"])),
     ("composer.json (both registries)", lambda: S.wpackagist_parse_composer_json(COMPOSER),
      lambda r: json.dumps(json.loads(r)["summary"]["by_registry"])),
+    ("known vulnerabilities", lambda: S.wpackagist_check_vulnerabilities(["wp-file-manager:6.8", "wp-file-manager:6.9"]),
+     lambda r: check_file_manager(json.loads(r)["packages"])),
     ("audit project (composer.lock)", lambda: audit_project(),
      lambda r: json.loads(r)["packages"]["wp-plugin/woocommerce"]["status"]),
 ]
+
+
+def check_file_manager(p):
+    """CVE-2020-25213 (fixed in 6.9) must be reported for 6.8 and not for 6.9."""
+    def cves(v):
+        return [x["cve"] for x in p[f"plugin/wp-file-manager:{v}"]["security"].get("vulnerabilities", [])]
+    assert "CVE-2020-25213" in cves("6.8") and "CVE-2020-25213" not in cves("6.9"), p
+    return "CVE-2020-25213 found in 6.8, not in 6.9"
 
 
 async def audit_project():

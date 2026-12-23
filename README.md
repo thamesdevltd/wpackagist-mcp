@@ -133,6 +133,20 @@ It also points out packages missing from the lock file and locked versions that 
 
 Your PHP version comes from `config.platform.php`, or the minimum in `require.php`. A minimum like `>=8.2` doesn't say what the server runs, so a mismatch is then reported as "maybe". Pass `php_version` for a definite answer. Pass `wp_version` to check a WordPress upgrade before you do it.
 
+**Known vulnerabilities** of the installed plugins, themes and WordPress are in each package's `security` field:
+
+| `status` | Meaning |
+|---|---|
+| `vulnerable` | The installed version is affected. Comes with severity, CVE, links and, when there is one, a `fix` |
+| `unconfirmed` | Something is listed, but it isn't clear whether it affects your version |
+| `none_known` | Nothing is listed for this version. That isn't proof that it's safe |
+| `unknown` | Couldn't be checked: not in the database, a dev version, or the lookup failed |
+
+Issues exploited in real attacks are marked `exploited_in_the_wild`. This needs a `composer.lock`. Pass `check_vulnerabilities: false` to turn it off.
+
+### `wpackagist_check_vulnerabilities`
+The same check for sites that don't use Composer: pass `packages` with versions (`woocommerce:8.4.0`, `theme:astra:4.1.0`) and/or `wp_version`.
+
 ### `wpackagist_parse_composer_json`
 For pasted text, when the project isn't on the same machine. Pass the contents of a `composer.json` (and `include_dev: true` to include `require-dev`). For every `wpackagist-*` and `wp-*` dependency it reports:
 
@@ -150,6 +164,7 @@ It handles `^`, `~`, `>=`, `<`, `!=`, wildcards (`1.2.*`), AND (space or comma) 
 - *"What's the latest WooCommerce on wp-packages?"*
 - *"Which WordPress plugins in ~/Sites/acme/bedrock are outdated?"*
 - *"Are the plugins in ~/Sites/acme/bedrock ready for PHP 8.4 and WordPress 7.2?"*
+- *"Does ~/Sites/acme/bedrock have plugins with known vulnerabilities?"*
 - *"Check my composer.json for outdated WordPress plugins"* (then paste the file)
 - *"Are woocommerce 8.4.0, akismet 5.2 and wordfence 7.10 up to date?"*
 
@@ -194,6 +209,7 @@ It handles `^`, `~`, `>=`, `<`, `!=`, wildcards (`1.2.*`), AND (space or comma) 
 - **Which version is "latest":** the one WordPress.org declares stable. If a newer tag exists that hasn't been declared stable, it's mentioned in `warnings`.
 - **wp-packages.org can lag behind:** some plugins don't tag every release, and those releases are missing there. Results for `wp-plugin/*` and `wp-theme/*` are compared with WordPress.org; when it has a newer version you get `wordpress_org_version` and a warning. Closed plugins are flagged too.
 - **Compatibility is what the author states.** WordPress.org only publishes requirements for the current release, so older versions aren't checked, and a plugin can still break on a version it claims to support. Test on staging.
+- **Vulnerability data** comes from [WPVulnerability](https://www.wpvulnerability.com) (CC0), which combines CVE, EUVD, JVN, Patchstack, Wordfence and WPScan. The check sends plugin and theme slugs and your WordPress version to `wpvulnerability.net`, never your project name, path or files. Results are cached for an hour while the server runs. Premium and custom plugins aren't covered.
 - **Abandoned plugins:** anything not updated for 2 years gets a warning.
 - **Release dates:** only the latest version has a date (WordPress.org doesn't publish per-version dates). Otherwise it's shown as `unknown`.
 - **Concurrency:** at most 8 upstream requests run at once. `composer.json` audits are capped at 200 WordPress dependencies.

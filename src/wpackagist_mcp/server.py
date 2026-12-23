@@ -16,6 +16,7 @@ import html
 import json
 import os
 import re
+import time
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
@@ -26,7 +27,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import Field
 
-from . import __version__
+from . import __version__, vulnerabilities as vulns
 from .versions import (
     MAX_CONSTRAINT_LEN,
     constraint_lower_bound,
@@ -45,6 +46,7 @@ from .versions import (
 WPACKAGIST_BASE = "https://wpackagist.org"
 WP_PACKAGES_BASE = "https://wp-packages.org"
 WORDPRESS_API_BASE = "https://api.wordpress.org"
+WPVULNERABILITY_BASE = "https://www.wpvulnerability.net"
 PACKAGIST_REPO_BASE = "https://repo.packagist.org"
 PROJECT_URL = "https://github.com/thamesdevltd/wpackagist-mcp"
 
@@ -79,6 +81,12 @@ CORE_PACKAGES = (
     "johnpbloch/wordpress-core",
 )
 STALE_YEARS = 2
+VULN_CACHE_SECONDS = 3600  # what the API's own Cache-Control asks for
+VULN_CACHE_ENTRIES = 1000
+VULN_SOURCE = (
+    "Vulnerability data from WPVulnerability (wpvulnerability.com). 'none_known' means nothing is "
+    "listed, not that the package is safe."
+)
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
 # ---------------------------------------------------------------------------
@@ -101,7 +109,7 @@ mcp = FastMCP(
         "wp-plugin/akismet). Full package names select the registry automatically; "
         "otherwise pass registry. To audit a project on this machine, use wpackagist_audit_project "
         "with its path: it reads composer.json and composer.lock itself, so it knows the exact "
-        "installed versions. Use wpackagist_parse_composer_json only for pasted composer.json text."
+        "installed versions, and it checks them for known vulnerabilities. Use wpackagist_parse_composer_json only for pasted composer.json text."
     ),
     log_level=_log_level(),  # type: ignore[arg-type]
 )
@@ -452,6 +460,85 @@ async def fetch_core(client: httpx.AsyncClient, name: str) -> Dict[str, Any]:
     return {
         "versions": versions, "latest_time": None, "api_latest": None,
         "requirements": requirements, "notes": [],
+    }
+
+
+_vuln_cache: Dict[str, Tuple[float, Any]] = {}
+
+
+async def fetch_vulnerabilities(client: httpx.AsyncClient, path: str) -> Any:
+    """Fetch one WPVulnerability 'data' object ('plugin/<slug>', 'theme/<slug>', 'core/<version>')."""
+    hit = _vuln_cache.get(path)
+    if hit and time.monotonic() - hit[0] < VULN_CACHE_SECONDS:
+        return hit[1]
+    kind, _, name = path.partition("/")
+    resp = await get_with_retry(client, f"{WPVULNERABILITY_BASE}/{kind}/{quote(name, safe='')}/", retries=1)
+    resp.raise_for_status()
+    body = _json(resp)
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict) or body.get("error") or data.get(kind) != name:
+        raise PackageError("The vulnerability database returned an unexpected answer.")
+    if len(_vuln_cache) >= VULN_CACHE_ENTRIES:
+        _vuln_cache.clear()
+    _vuln_cache[path] = (time.monotonic(), data)
+    return data
+
+
+async def _vulnerability_data(paths: List[str]) -> Dict[str, Any]:
+    """Look up several paths; each value is a data object or an Exception."""
+    unique = list(dict.fromkeys(paths))
+    async with new_client() as client:
+        found = await asyncio.gather(
+            *[fetch_vulnerabilities(client, p) for p in unique], return_exceptions=True
+        )
+    return dict(zip(unique, found))
+
+
+def _add_vulnerabilities(
+    row: Dict[str, Any], data: Any, installed: Optional[str], core: bool = False
+) -> None:
+    """Attach the assessment to a report row, and put a known vulnerability first in its status."""
+    if installed is None:
+        result = vulns.unknown("The installed version is unknown.")
+    elif _is_dev_version(installed):
+        result = vulns.unknown("A dev branch is installed, so its version can't be compared.")
+    elif isinstance(data, BaseException):
+        result = vulns.unknown(f"Vulnerability lookup failed: {_error_text(data)}")  # type: ignore[arg-type]
+    elif core:
+        result = vulns.assess_core(data, installed)
+    else:
+        result = vulns.assess(data, installed, row.get("newest_in_constraint"), row.get("latest_version"))
+    row["security"] = result
+    if result["status"] == vulns.VULNERABLE:
+        urgent = ", exploited in the wild" if result.get("exploited_in_the_wild") else ""
+        n = result["count"]
+        text = f"VULNERABLE ({n} known, highest severity: {result['highest_severity']}{urgent})"
+        row["status"] = f"{text}. {row['status']}" if row.get("status") else text
+
+
+async def _add_core_fix(row: Dict[str, Any]) -> None:
+    """For a vulnerable WordPress version, find the nearest newer release with nothing listed."""
+    installed = row.get("installed_version")
+    if row["security"]["status"] != vulns.VULNERABLE or not installed:
+        return
+    allowed = row.get("newest_in_constraint")
+    options = [v for v in (allowed, row.get("newest_in_branch"), row.get("latest_version")) if v]
+    options = [v for v in dict.fromkeys(options) if version_gt(v, installed)]
+    data = await _vulnerability_data([f"core/{v}" for v in options])
+    for v in options:
+        if vulns.assess_core(data[f"core/{v}"], v)["status"] == vulns.NONE_KNOWN:
+            row["security"]["fix"] = f"update to {v}, which has nothing listed" + (
+                "" if v == allowed else " (change the constraint first)"
+            )
+            return
+
+
+def _security_counts(rows: List[Dict[str, Any]]) -> Dict[str, int]:
+    found = [r["security"]["status"] for r in rows if "security" in r]
+    return {
+        "vulnerable": found.count(vulns.VULNERABLE),
+        "vulnerability_unconfirmed": found.count(vulns.UNCONFIRMED),
+        "vulnerability_unknown": found.count(vulns.UNKNOWN),
     }
 
 
@@ -941,6 +1028,19 @@ async def wpackagist_search(
     return _dump(out)
 
 
+def _split_version(raw: str) -> Tuple[str, Optional[str]]:
+    """'theme:astra:4.1.0' -> ('theme:astra', '4.1.0'); the version is None when absent."""
+    entry, installed = raw.strip(), None
+    type_prefix = ""
+    for t in ("plugin:", "theme:"):
+        if entry.lower().startswith(t):
+            type_prefix, entry = t, entry[len(t):]
+    head, sep, tail = entry.rpartition(":")
+    if sep and head and re.match(r"^v?\d", tail.strip(), re.IGNORECASE):
+        entry, installed = head, tail.strip()
+    return type_prefix + entry, installed
+
+
 @mcp.tool(
     name="wpackagist_check_updates",
     title="Check installed plugins/themes for updates",
@@ -971,15 +1071,7 @@ async def wpackagist_check_updates(
     parsed: List[Tuple[str, Tuple[str, str, str], Optional[str]]] = []
     results: Dict[str, Any] = {}
     for raw in packages:
-        entry, installed = raw.strip(), None
-        type_prefix = ""
-        for t in ("plugin:", "theme:"):
-            if entry.lower().startswith(t):
-                type_prefix, entry = t, entry[len(t):]
-        head, sep, tail = entry.rpartition(":")
-        if sep and head and re.match(r"^v?\d", tail.strip(), re.IGNORECASE):
-            entry, installed = head, tail.strip()
-        entry = type_prefix + entry
+        entry, installed = _split_version(raw)
         try:
             parsed.append((raw, resolve_package(entry, None, registry), installed))
         except PackageError as e:
@@ -1178,6 +1270,7 @@ async def _audit(
     env: Dict[str, Any],
     core: Optional[Dict[str, Any]] = None,
     locked: bool = False,
+    security: bool = False,
 ) -> Dict[str, Any]:
     """Look up every entry and compare. With locked=True, entries carry an 'installed' version."""
     if len(entries) > MAX_COMPOSER_DEPS:
@@ -1192,8 +1285,14 @@ async def _audit(
         else:
             valid.append(e)
     unique = list(dict.fromkeys(e["item"] for e in valid))
-    fetched, core_row = await asyncio.gather(
-        fetch_many(unique), _audit_core(core, env, locked) if core else asyncio.sleep(0)
+    paths = [f"{ptype}/{slug}" for _, ptype, slug in unique] if security else []
+    core_version = core["installed"] if security and core else None
+    if core_version and parse_version(core_version) and not _is_dev_version(core_version):
+        paths.append(f"core/{core_version}")
+    fetched, core_row, vuln_data = await asyncio.gather(
+        fetch_many(unique),
+        _audit_core(core, env, locked) if core else asyncio.sleep(0),
+        _vulnerability_data(paths),
     )
     by_item = dict(zip(unique, fetched))
 
@@ -1228,6 +1327,15 @@ async def _audit(
             **_extras(info),
         }, info, env)
 
+    if security:
+        for e in valid:  # closed or missing packages too: those need the check most
+            _add_vulnerabilities(
+                report[e["key"]], vuln_data[f"{e['item'][1]}/{e['item'][2]}"], e.get("installed")
+            )
+        if core_row:
+            _add_vulnerabilities(core_row, vuln_data.get(f"core/{core_version}"), core_version, core=True)
+            await _add_core_fix(core_row)
+
     regs = [e["item"][0] for e in entries]
     rows = list(report.values())
     summary: Dict[str, Any] = {
@@ -1241,12 +1349,16 @@ async def _audit(
         **_compat_counts(rows),
         "errors": sum(1 for r in rows if "error" in r),
     }
+    if security:
+        summary.update(_security_counts(rows + ([core_row] if core_row else [])))
     if locked:
         summary["not_in_lock"] = sum(1 for e in entries if e.get("installed") is None)
     out: Dict[str, Any] = {"summary": summary, "environment": env}
     if core_row:
         out["wordpress_core"] = core_row
     out["packages"] = report
+    if security:
+        out["security_source"] = VULN_SOURCE
     return out
 
 
@@ -1354,6 +1466,15 @@ async def wpackagist_audit_project(
     include_dev: Annotated[bool, Field(description="Also check dev packages")] = False,
     php_version: PhpArg = None,
     wp_version: WpArg = None,
+    check_vulnerabilities: Annotated[
+        bool,
+        Field(
+            description=(
+                "Look up known vulnerabilities of the installed versions. Sends the plugin/theme "
+                "slugs and the WordPress version to wpvulnerability.net"
+            )
+        ),
+    ] = True,
 ) -> str:
     """
     Audit the WordPress plugins and themes of a Composer project on this machine. Reads
@@ -1364,6 +1485,8 @@ async def wpackagist_audit_project(
     It also covers WordPress core, and checks whether each plugin's latest release supports the
     project's PHP and WordPress versions. Those are read from the project; composer.json often
     only gives a minimum PHP, so pass php_version if you know what the server runs.
+    Installed versions are checked for known vulnerabilities; report those first. A security
+    status of 'unknown' or 'unconfirmed' must never be presented as safe.
     Only those two files are read, and nothing is changed.
     """
     network = "Network and device paths are not supported. Pass a local project folder."
@@ -1410,7 +1533,10 @@ async def wpackagist_audit_project(
     env = _environment(data or {}, lock or {}, php_version, wp_version)
     core = _core_package(data or {}, lock or {})
     if entries or core:
-        out = await _audit(entries, project, env, core, locked=lock is not None)
+        out = await _audit(
+            entries, project, env, core, locked=lock is not None,
+            security=check_vulnerabilities and lock is not None,
+        )
     else:
         out = {
             "summary": {"project": project, "total_wordpress_deps": 0},
@@ -1422,9 +1548,75 @@ async def wpackagist_audit_project(
     if lock is None and entries:
         out["note"] = (
             "No composer.lock found, so the installed versions are unknown: each constraint's "
-            "lower bound is used instead."
+            "lower bound is used instead, and vulnerabilities were not checked."
         )
     return _dump(out)
+
+
+@mcp.tool(
+    name="wpackagist_check_vulnerabilities",
+    title="Check plugin, theme and WordPress versions for known vulnerabilities",
+    annotations=_READ_ONLY,
+    structured_output=False,
+)
+async def wpackagist_check_vulnerabilities(
+    packages: Annotated[
+        List[str],
+        Field(
+            max_length=MAX_BULK,
+            description=(
+                "Up to 20 'package:installed_version' items, e.g. 'woocommerce:8.4.0', "
+                "'theme:astra:4.1.0', 'wp-plugin/akismet:5.3'. The version is required."
+            ),
+        ),
+    ] = [],
+    wp_version: Annotated[
+        Optional[str], Field(max_length=32, description="Installed WordPress version to check, e.g. '6.7.1'")
+    ] = None,
+) -> str:
+    """
+    Check installed versions of plugins, themes and WordPress itself for known vulnerabilities.
+    For a Composer project use wpackagist_audit_project instead: it reads the versions itself.
+    Sends the slugs and the WordPress version to wpvulnerability.net. A status of 'unknown' or
+    'unconfirmed' must never be presented as safe.
+    """
+    if not packages and not wp_version:
+        raise ToolError("Give at least one 'package:version', or wp_version.")
+    if wp_version is not None and (parse_version(wp_version) is None or _is_dev_version(wp_version)):
+        raise ToolError(f"wp_version must be a version number such as 6.7.1, not {wp_version!r}.")
+
+    checks: List[Tuple[str, str, str]] = []  # (result key, path, version)
+    results: Dict[str, Any] = {}
+    for raw in packages:
+        name, installed = _split_version(raw)
+        try:
+            _, ptype, slug = resolve_package(name, None, None)
+        except PackageError as e:
+            results[raw] = {"error": str(e)}
+            continue
+        if installed is None:
+            results[raw] = {"error": "Add the installed version, e.g. 'woocommerce:8.4.0'."}
+            continue
+        checks.append((f"{ptype}/{slug}:{installed}", f"{ptype}/{slug}", installed))
+    core = wp_version.strip() if wp_version else None
+    data = await _vulnerability_data([p for _, p, _ in checks] + ([f"core/{core}"] if core else []))
+
+    for key, path, installed in checks:
+        row: Dict[str, Any] = {}
+        _add_vulnerabilities(row, data[path], installed)
+        results[key] = row
+    out: Dict[str, Any] = {}
+    if core:
+        core_row: Dict[str, Any] = {}
+        _add_vulnerabilities(core_row, data[f"core/{core}"], core, core=True)
+        out["wordpress_core"] = {"version": core, **core_row}
+    rows = list(results.values()) + ([out["wordpress_core"]] if core else [])
+    return _dump({
+        "summary": {**_security_counts(rows), "errors": sum(1 for r in rows if "error" in r)},
+        **out,
+        "packages": results,
+        "security_source": VULN_SOURCE,
+    })
 
 
 # ---------------------------------------------------------------------------
