@@ -140,3 +140,13 @@ async def test_parse_composer_json_reports_newest_in_constraint():
     row = r["packages"]["wp-plugin/a"]
     assert row["newest_in_constraint"] == "1.5" and row["latest_version"] == "2.1"
     assert "OUTSIDE" in row["status"] and "1.5" in row["status"]
+
+
+@pytest.mark.parametrize("path", [r"\\host\share", "//host/share", r"\/host\share", r"\\?\UNC\host\share", r"\\.\pipe\x", " //host/share"])
+async def test_network_paths_rejected_before_touching_disk(monkeypatch, path):
+    def boom(_):
+        raise AssertionError("filesystem touched")
+
+    monkeypatch.setattr(S, "_read_composer_file", boom)
+    with pytest.raises(ToolError, match="Network and device paths"):
+        await S.wpackagist_audit_project(path)

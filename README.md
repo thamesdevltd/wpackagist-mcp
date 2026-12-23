@@ -108,7 +108,7 @@ Keyword search of WordPress.org plugins and themes (`query`, `package_type`: `pl
 Compares installed versions with the latest stable versions. Items look like `woocommerce:8.4.0`, `theme:astra:4.1.0` or `wp-plugin/akismet:5.3`.
 
 ### `wpackagist_audit_project`
-Audits a Composer project on your machine. Pass its folder as an absolute `path` (for Bedrock, the Bedrock root), and `include_dev: true` to include dev packages. It reads `composer.lock` for the exact installed versions and `composer.json` for the constraints, so you don't paste anything. It reads only those two files and changes nothing.
+Audits a Composer project on your machine. Pass its folder as an absolute `path` (for Bedrock, the Bedrock root), and `include_dev: true` to include dev packages. It reads `composer.lock` for the exact installed versions and `composer.json` for the constraints, so you don't paste anything. It reads only those two files and changes nothing. Network paths (`\\server\share`) are refused.
 
 | Field | Meaning |
 |---|---|

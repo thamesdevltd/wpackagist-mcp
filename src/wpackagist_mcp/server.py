@@ -1062,10 +1062,17 @@ async def wpackagist_audit_project(
     would install) and what to do. Without a composer.lock it falls back to the constraints.
     Only those two files are read, and nothing is changed.
     """
+    network = "Network and device paths are not supported. Pass a local project folder."
+    # Checked before any filesystem call: on Windows, merely opening \\\\host\\share sends the
+    # user's NTLM credentials to that host.
+    if re.match(r"[\\/]{2}", path.strip()):
+        raise ToolError(network)
     try:
         root = Path(path.strip()).expanduser()
     except RuntimeError:
         raise ToolError("Could not resolve '~' in the path. Pass an absolute path.")
+    if re.match(r"[\\/]{2}", str(root)):  # e.g. a home folder on a network share
+        raise ToolError(network)
     if not root.is_absolute():
         raise ToolError("Pass an absolute path to the project folder.")
     if root.name in ("composer.json", "composer.lock"):
