@@ -56,7 +56,7 @@ Or add it to a project's `.mcp.json`:
 }
 ```
 
-To pin a release, use `wpackagist-mcp@1.1.0`. To run the latest unreleased code: `uvx --from git+https://github.com/thamesdevltd/wpackagist-mcp wpackagist-mcp`.
+To pin a release, use `wpackagist-mcp@1.1.1`. To run the latest unreleased code: `uvx --from git+https://github.com/thamesdevltd/wpackagist-mcp wpackagist-mcp`.
 
 ### With pip
 

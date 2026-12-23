@@ -1,6 +1,7 @@
 """PHP / WordPress compatibility and WordPress core reporting (HTTP mocked)."""
 
 import json
+import time
 from datetime import date
 
 import httpx
@@ -177,3 +178,17 @@ def test_partial_version_is_a_maybe():
     req = {"version": "1", "php": "8.2.1", "wordpress": None, "tested_up_to": None}
     assert S._compatibility(req, env)["compatible"] is None
     assert S._compatibility({**req, "php": "8.20"}, env)["compatible"] is False
+
+
+def test_long_php_constraint_is_ignored_quickly():
+    start = time.perf_counter()
+    env = S._environment({"require": {"php": " " * 400_000 + "x"}}, {}, None, None)
+    assert env["php"] is None and time.perf_counter() - start < 0.5
+
+
+@pytest.mark.parametrize("value,php,exact", [
+    ("8.2", "8.2", True), (" == 8.2.1 ", "8.2.1", True), ("=8.2", "8.2", True), ("^8.2", "8.2", False), ("8.2.*", "8.2", False),
+])
+def test_php_constraint_forms(value, php, exact):
+    env = S._environment({"require": {"php": value}}, {}, None, None)
+    assert (env["php"], env["php_exact"]) == (php, exact)

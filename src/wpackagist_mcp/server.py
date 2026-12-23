@@ -28,6 +28,7 @@ from pydantic import Field
 
 from . import __version__
 from .versions import (
+    MAX_CONSTRAINT_LEN,
     constraint_lower_bound,
     is_prerelease,
     parse_constraint,
@@ -530,7 +531,7 @@ def _extras(info: Dict[str, Any]) -> Dict[str, Any]:
 # PHP / WordPress compatibility
 # ---------------------------------------------------------------------------
 
-_PLAIN_VERSION_RE = re.compile(r"^\s*=?=?\s*v?\d+(\.\d+){1,3}\s*$", re.IGNORECASE)
+_PLAIN_VERSION_RE = re.compile(r"={0,2}v?\d{1,9}(\.\d{1,9}){1,3}", re.IGNORECASE)
 
 
 def _environment(
@@ -547,10 +548,11 @@ def _environment(
     def first(options: List[Tuple[Any, str]]) -> Tuple[Optional[str], bool, Optional[str]]:
         """First usable (version or constraint, source) as (version, exact, source)."""
         for value, source in options:
-            if not isinstance(value, str):
+            if not isinstance(value, str) or len(value) > MAX_CONSTRAINT_LEN:
                 continue
-            if _PLAIN_VERSION_RE.match(value):
-                return value.strip().lstrip("=").strip(), True, source
+            plain = "".join(value.split()) if value.lstrip().startswith("=") else value.strip()
+            if _PLAIN_VERSION_RE.fullmatch(plain):
+                return plain.lstrip("="), True, source
             lower = constraint_lower_bound(value)
             if lower:
                 return lower, False, f"{source} ({value})"
